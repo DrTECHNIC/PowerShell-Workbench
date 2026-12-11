@@ -96,14 +96,16 @@ export type PsWorkbenchAPI = {
   copyText: (text: string) => Promise<boolean>;
   parseScript: (scriptPath: string) => Promise<ParsedScriptResult>;
   getBundledScripts: () => Promise<ScriptItem[]>;
-  unblockScripts: (paths: string[]) => Promise<{ ok: boolean; count: number; error?: string }>;
+  getScriptStatus: (scriptPath: string) => Promise<{ ok: boolean; blocked: boolean; error?: string }>;
+  unblockScript: (scriptPath: string) => Promise<{ ok: boolean; blocked: boolean; error?: string }>;
   getShellInfo: () => Promise<ShellInfo>;
   completePath: (token: string, isFirstToken?: boolean) => Promise<string[]>;
-  runCommand: (command: string) => Promise<{ ok: boolean; error?: string }>;
+  runCommand: (command: string, scriptPath?: string) => Promise<{ ok: boolean; error?: string }>;
+  openPowerShell: (command: string, scriptPath: string) => Promise<{ ok: boolean; error?: string }>;
   stopCommand: () => Promise<void>;
   onTerminalEvent: (listener: (event: TerminalEvent) => void) => () => void;
-  loadConfig: () => Promise<StoredConfig | null>;
-  saveConfig: (config: StoredConfig) => Promise<void>;
+  loadConfig: () => Promise<{ config: StoredConfig | null; warning?: string }>;
+  saveConfig: (config: StoredConfig) => Promise<{ ok: boolean; error?: string }>;
 };
 
 declare global {

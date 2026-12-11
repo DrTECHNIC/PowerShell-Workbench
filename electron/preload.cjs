@@ -1,4 +1,4 @@
-const { contextBridge, ipcRenderer, clipboard, webUtils } = require("electron");
+const { contextBridge, ipcRenderer, webUtils } = require("electron");
 
 contextBridge.exposeInMainWorld("psWorkbench", {
   minimizeWindow: () => ipcRenderer.send("window:minimize"),
@@ -20,22 +20,17 @@ contextBridge.exposeInMainWorld("psWorkbench", {
     return file && file.path ? file.path : "";
   },
 
-  copyText: async (text) => {
-    try {
-      clipboard.writeText(text);
-      return true;
-    } catch (_) {
-      return false;
-    }
-  },
+  copyText: (text) => ipcRenderer.invoke("clipboard:copy", text),
 
   parseScript: (scriptPath) => ipcRenderer.invoke("scripts:parse", scriptPath),
   getBundledScripts: () => ipcRenderer.invoke("scripts:bundled"),
-  unblockScripts: (paths) => ipcRenderer.invoke("scripts:unblock", paths),
+  getScriptStatus: (scriptPath) => ipcRenderer.invoke("scripts:status", scriptPath),
+  unblockScript: (scriptPath) => ipcRenderer.invoke("scripts:unblock", scriptPath),
   getShellInfo: () => ipcRenderer.invoke("terminal:info"),
   completePath: (token, isFirstToken) =>
     ipcRenderer.invoke("terminal:completePath", { token, isFirstToken }),
-  runCommand: (command) => ipcRenderer.invoke("terminal:run", command),
+  runCommand: (command, scriptPath) => ipcRenderer.invoke("terminal:run", command, scriptPath),
+  openPowerShell: (command, scriptPath) => ipcRenderer.invoke("terminal:openExternal", command, scriptPath),
   stopCommand: () => ipcRenderer.invoke("terminal:stop"),
 
   onTerminalEvent: (listener) => {

@@ -1,12 +1,12 @@
-const { app, BrowserWindow, ipcMain, dialog } = require("electron");
+const { app, BrowserWindow, ipcMain, dialog, clipboard } = require("electron");
 const path = require("path");
 const fs = require("fs");
 const os = require("os");
+const { randomUUID } = require("crypto");
+const { pathToFileURL } = require("url");
 const { spawn, execFileSync, execFile } = require("child_process");
 const { parseScriptFile } = require("./psParser.cjs");
 
-const DONE_MARKER = "__PSW_CMD_DONE__";
-const INIT_MARKER = "__PSW_SHELL_READY__";
 const PROJECT_NAME = "PS Workbench";
 
 function getProjectRoot() {
@@ -28,7 +28,8 @@ let shellInfo = {
   encoding: "UTF-8",
 };
 let shellReady = false;
-let stdoutBuffer = "";
+let session = null;
+let configWriteBlocked = false;
 
 function stripAnsi(str) {
   return str.replace(/\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g, "");
@@ -79,28 +80,58 @@ function detectPowerShell() {
   };
 }
 
-function unblockFilesSilently(filePaths) {
-  return new Promise((resolve) => {
-    const existing = (filePaths || []).filter((p) => typeof p === "string" && p && fs.existsSync(p));
-    if (existing.length === 0) {
-      resolve({ ok: true, count: 0 });
-      return;
+function validateScriptPath(filePath) {
+  if (typeof filePath !== "string" || !path.isAbsolute(filePath) || path.extname(filePath).toLowerCase() !== ".ps1") {
+    throw new Error("Укажите абсолютный путь к .ps1-файлу.");
+  }
+  if (!fs.statSync(filePath).isFile()) throw new Error("Скрипт не является файлом.");
+}
+
+async function getScriptStatus(filePath) {
+  try {
+    validateScriptPath(filePath);
+    if (process.platform !== "win32") return { ok: true, blocked: false };
+    try {
+      const zone = await fs.promises.readFile(filePath + ":Zone.Identifier", "utf8");
+      const zoneId = /^ZoneId\s*=\s*(\d+)/im.exec(zone);
+      return { ok: true, blocked: !zoneId || Number(zoneId[1]) >= 3 };
+    } catch (err) {
+      if (err.code === "ENOENT" || err.code === "ENOTDIR") return { ok: true, blocked: false };
+      throw err;
     }
-    const encodedList = Buffer.from(JSON.stringify(existing), "utf8").toString("base64");
-    const cmd = `$paths = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encodedList}')) | ConvertFrom-Json; foreach ($p in $paths) { try { Unblock-File -LiteralPath $p -ErrorAction SilentlyContinue } catch {} }`;
-    execFile(
-      shellInfo.shellExe || "powershell.exe",
-      ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd],
-      { timeout: 6000, windowsHide: true },
-      (err) => {
-        if (err) {
-          resolve({ ok: false, count: 0, error: err.message });
-        } else {
-          resolve({ ok: true, count: existing.length });
-        }
-      },
-    );
+  } catch (err) {
+    return { ok: false, error: err.message, blocked: false };
+  }
+}
+
+async function unblockScript(filePath) {
+  const status = await getScriptStatus(filePath);
+  if (!status.ok || !status.blocked) return status;
+  const confirmation = await dialog.showMessageBox(mainWindow, {
+    type: "warning", title: "Разблокировка PowerShell-скрипта",
+    message: "Разблокировать выбранный скрипт?", detail: filePath + "\nРазблокируйте файл только если доверяете его источнику.",
+    buttons: ["Разблокировать", "Отмена"], defaultId: 1, cancelId: 1, noLink: true,
   });
+  if (confirmation.response !== 0) return { ok: false, blocked: true, error: "Разблокировка отменена." };
+  return new Promise((resolve) => {
+    execFile(shellInfo.shellExe, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+      "$ErrorActionPreference = 'Stop'; Unblock-File -LiteralPath $env:PSW_UNBLOCK_TARGET"], {
+      env: { ...process.env, PSW_UNBLOCK_TARGET: filePath }, timeout: 8000, windowsHide: true,
+    }, async (err) => {
+      if (err) return resolve({ ok: false, blocked: true, error: err.message });
+      const result = await getScriptStatus(filePath);
+      resolve(result.blocked ? { ok: false, blocked: true, error: "Файл остался заблокированным." } : result);
+    });
+  });
+}
+
+async function checkRunScript(filePath) {
+  if (filePath === undefined) return null; // Ручная команда терминала.
+  const status = await getScriptStatus(filePath);
+  if (!status.ok) return status.error;
+  if (status.blocked) return "Скрипт заблокирован Windows. Откройте настройки, раздел «Сценарии», и нажмите на иконку раскрытого замка слева от глазика. Разблокируйте файл только если доверяете его источнику.";
+  const parsed = await parseScriptFile(filePath, shellInfo.shellExe);
+  return parsed.ok ? null : parsed.error || "Не удалось проверить скрипт.";
 }
 
 async function loadBundledScripts() {
@@ -112,11 +143,10 @@ async function loadBundledScripts() {
     ? ["hello.ps1"]
     : fs
         .readdirSync(dir)
-        .filter((name) => name.toLowerCase().endsWith(".ps1"))
+        .filter((name) => name.toLowerCase().endsWith(".ps1") && name.toLowerCase() !== "script-template.ps1")
         .sort((a, b) => a.localeCompare(b));
 
   const fullPaths = entries.map((name) => path.join(dir, name));
-  await unblockFilesSilently(fullPaths);
 
   const items = [];
   for (let i = 0; i < entries.length; i++) {
@@ -152,113 +182,97 @@ function sendTerminalEvent(payload) {
   }
 }
 
+function getShellWorkingDirectory() {
+  try { if (fs.statSync(shellInfo.cwd).isDirectory()) return shellInfo.cwd; } catch (_) { /* Non-filesystem PowerShell location. */ }
+  return shellInfo.projectRoot;
+}
+
 function startPowerShellSession() {
   stopPowerShellProcessOnly();
   shellReady = false;
-  stdoutBuffer = "";
-
-  const args = [
-    "-NoLogo",
-    "-NoExit",
-    "-NoProfile",
-    "-ExecutionPolicy",
-    "Bypass",
-    "-Command",
-    "-",
-  ];
-
-  psProcess = spawn(shellInfo.shellExe, args, {
-    cwd: shellInfo.cwd || shellInfo.projectRoot,
-    windowsHide: true,
-    stdio: ["pipe", "pipe", "pipe"],
+  const child = spawn(shellInfo.shellExe, ["-NoLogo", "-NoExit", "-NoProfile", "-Command", "-"], {
+    cwd: getShellWorkingDirectory(), windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
   });
-
-  psProcess.stdout.setEncoding("utf8");
-  psProcess.stderr.setEncoding("utf8");
-
-  psProcess.stdout.on("data", (chunk) => {
-    stdoutBuffer += chunk;
-    const lines = stdoutBuffer.split(/\r?\n/);
-    stdoutBuffer = lines.pop() ?? "";
-
+  psProcess = child;
+  const current = { child, ready: false, pending: null, buffer: "", stderr: "", init: "__PSW_READY_" + randomUUID(), timer: null };
+  session = current;
+  const fail = (message) => {
+    if (session !== current) return;
+    stopPowerShellProcessOnly();
+    sendTerminalEvent({ type: "error", message });
+  };
+  current.timer = setTimeout(() => fail("PowerShell не сообщил о готовности."), 10000);
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => {
+    if (session !== current) return;
+    current.buffer += chunk;
+    const lines = current.buffer.split(/\r?\n/);
+    current.buffer = lines.pop() || "";
     for (const rawLine of lines) {
-      const plainLine = stripAnsi(rawLine);
-
-      if (plainLine.startsWith(INIT_MARKER)) {
-        const parts = plainLine.split("|");
-        if (parts[1]) shellInfo.cwd = parts[1].trim();
-        shellReady = true;
+      const line = stripAnsi(rawLine);
+      if (line.startsWith(current.init + "|")) {
+        shellInfo.cwd = line.slice(current.init.length + 1).trim() || shellInfo.cwd;
+        current.ready = shellReady = true;
+        clearTimeout(current.timer);
         sendTerminalEvent({ type: "info", info: shellInfo });
         continue;
       }
-
-      const doneIdx = plainLine.indexOf(DONE_MARKER);
-      if (doneIdx !== -1) {
-        if (doneIdx > 0 && shellReady) {
-          const rawDoneIdx = rawLine.indexOf(DONE_MARKER);
-          const prefix = rawDoneIdx > 0 ? rawLine.slice(0, rawDoneIdx) : plainLine.slice(0, doneIdx);
-          if (prefix) sendTerminalEvent({ type: "stdout", text: prefix });
-        }
-        const parts = plainLine.slice(doneIdx).split("|");
-        const exitCode = Number.parseInt(parts[1] || "0", 10) || 0;
-        const nextCwd = parts.slice(2).join("|").trim();
-        if (nextCwd) shellInfo.cwd = nextCwd;
-        sendTerminalEvent({ type: "done", exitCode, cwd: shellInfo.cwd });
-        continue;
-      }
-
-      if (shellReady) {
+      if (current.pending && line.startsWith(current.pending + "|")) {
+        const parts = line.slice(current.pending.length + 1).split("|");
+        const code = Number.parseInt(parts.shift(), 10);
+        shellInfo.cwd = parts.join("|").trim() || shellInfo.cwd;
+        current.pending = null;
+        sendTerminalEvent({ type: "done", exitCode: Number.isFinite(code) ? code : 1, cwd: shellInfo.cwd });
+      } else if (current.ready) {
         sendTerminalEvent({ type: "stdout", text: rawLine });
       }
     }
   });
-
-  psProcess.stderr.on("data", (chunk) => {
-    if (!shellReady) return;
-    const cleaned = stripAnsi(chunk);
-    const lines = cleaned.split(/\r?\n/);
-    for (const line of lines) {
-      if (line.length > 0) {
-        sendTerminalEvent({ type: "stderr", text: line });
-      }
-    }
+  child.stderr.on("data", (chunk) => {
+    if (session !== current) return;
+    current.stderr += chunk;
+    const lines = current.stderr.split(/\r?\n/);
+    current.stderr = lines.pop() || "";
+    for (const line of lines) if (line) sendTerminalEvent({ type: "stderr", text: stripAnsi(line) });
   });
-
-  psProcess.on("exit", () => {
-    psProcess = null;
-    shellReady = false;
+  child.on("error", (err) => fail("Ошибка запуска PowerShell: " + err.message));
+  child.stdin.on("error", (err) => fail("Ошибка записи в PowerShell: " + err.message));
+  child.on("close", (code) => {
+    if (session !== current) return;
+    if (current.buffer) sendTerminalEvent({ type: "stdout", text: current.buffer });
+    if (current.stderr) sendTerminalEvent({ type: "stderr", text: stripAnsi(current.stderr) });
+    fail("Сессия PowerShell завершилась (код " + String(code) + "). Следующая команда запустит новую сессию.");
   });
-
-  psProcess.on("error", (err) => {
-    sendTerminalEvent({
-      type: "error",
-      message: `Ошибка запуска PowerShell: ${err.message}`,
-    });
-  });
-
-  const initLine =
-    `try { chcp 65001 | Out-Null } catch {}; ` +
-    `[Console]::InputEncoding = [System.Text.Encoding]::UTF8; ` +
-    `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ` +
-    `$OutputEncoding = [System.Text.Encoding]::UTF8; ` +
-    `$ProgressPreference = 'SilentlyContinue'; ` +
-    `if ($PSStyle) { $PSStyle.OutputRendering = 'PlainText' }; ` +
-    `Write-Output "${INIT_MARKER}|$((Get-Location).Path)"\n`;
-
-  psProcess.stdin.write(initLine);
+  child.stdin.write("[Console]::InputEncoding = [Text.Encoding]::UTF8; [Console]::OutputEncoding = [Text.Encoding]::UTF8; $OutputEncoding = [Text.Encoding]::UTF8; $ProgressPreference = 'SilentlyContinue'; if ($PSStyle) { $PSStyle.OutputRendering = 'PlainText' }; Write-Output \"" + current.init + "|$((Get-Location).Path)\"\n");
+  return current;
 }
 
 function stopPowerShellProcessOnly() {
-  if (psProcess) {
-    try {
-      psProcess.kill();
-    } catch (_) {
-      // ignore
-    }
-    psProcess = null;
-  }
+  const current = session;
+  session = null;
+  psProcess = null;
+  shellReady = false;
+  if (!current) return;
+  clearTimeout(current.timer);
+  const child = current.child;
+  if (child.exitCode !== null || !child.pid) return;
+  if (process.platform === "win32") {
+    execFile("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, timeout: 5000 }, (err) => {
+      if (err && child.exitCode === null) child.kill();
+    });
+  } else child.kill();
 }
 
+async function waitForShell() {
+  const current = session || startPowerShellSession();
+  const deadline = Date.now() + 10000;
+  while (session === current && !current.ready && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  if (session !== current || !current.ready) throw new Error("PowerShell не готов к выполнению команд.");
+  return current;
+}
 
 function completeFileSystemPath(rawToken, isFirstToken) {
   const token = String(rawToken ?? "");
@@ -330,10 +344,8 @@ function completeFileSystemPath(rawToken, isFirstToken) {
     const needsQuotes =
       Boolean(quoteChar) || /[\s'"`$&#;(){}\[\],|<>@]/.test(completedRaw);
     if (needsQuotes) {
-      const q = quoteChar || '"';
-      const escaped =
-        q === '"' ? completedRaw.replace(/"/g, '`"') : completedRaw.replace(/'/g, "''");
-      results.push(`${q}${escaped}${q}`);
+      const escaped = completedRaw.replace(/['\u2018-\u201b]/g, "$&$&");
+      results.push("'" + escaped + "'");
     } else {
       results.push(completedRaw);
     }
@@ -344,6 +356,87 @@ function completeFileSystemPath(rawToken, isFirstToken) {
 
 function getConfigPath() {
   return path.join(app.getPath("userData"), "ps-workbench-config.json");
+}
+
+function isConfigValid(config) {
+  const record = value => Boolean(value) && typeof value === "object" && !Array.isArray(value);
+  const optional = (value, validate) => value === undefined || validate(value);
+  const string = value => typeof value === "string";
+  const boolean = value => typeof value === "boolean";
+  const strings = value => Array.isArray(value) && value.every(string);
+  if (!record(config)) return false;
+  if (!optional(config.schemaVersion, v => Number.isInteger(v) && v >= 1 && v <= 4)) return false;
+  if (!optional(config.promptMode, v => ["name", "path"].includes(v))) return false;
+  if (!optional(config.colors, v => record(v) && Object.values(v).every(c => string(c) && /^#[0-9a-f]{6}$/i.test(c)))) return false;
+  if (!optional(config.collapsedGroups, v => record(v) && Object.values(v).every(boolean))) return false;
+  if (!optional(config.scripts, Array.isArray)) return false;
+  for (const script of config.scripts || []) {
+    if (!record(script) || !["id", "file", "title", "shortTitle", "description", "sourcePath"].every(k => string(script[k]))) return false;
+    if (!["rename", "inspect"].includes(script.kind) || !Array.isArray(script.flags)) return false;
+    if (!["group", "groupId", "icon", "defaultParameterSet"].every(k => optional(script[k], string)) || !optional(script.hidden, boolean)) return false;
+    for (const flag of script.flags) {
+      if (!record(flag) || !["id", "name", "label", "description"].every(k => string(flag[k]))) return false;
+      if (!/^-[\p{L}_][\p{L}\p{N}_-]*$/u.test(flag.name) || !["toggle", "text", "number", "select", "path"].includes(flag.type)) return false;
+      if (!["mandatory", "isBoolParam", "isPrimaryPath"].every(k => optional(flag[k], boolean))) return false;
+      if (!["min", "max"].every(k => optional(flag[k], Number.isFinite))) return false;
+      if (!optional(flag.defaultValue, v => string(v) || boolean(v))) return false;
+      if (!["options", "parameterSets", "mandatoryInSets"].every(k => optional(flag[k], strings))) return false;
+    }
+  }
+  return true;
+}
+
+function allowedSender(event) {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame) return false;
+  const url = event.senderFrame.url;
+  if (!app.isPackaged && process.env.VITE_DEV_SERVER_URL === "http://localhost:5173") return new URL(url).origin === "http://localhost:5173";
+  return url === pathToFileURL(path.join(__dirname, "..", "dist", "index.html")).href;
+}
+
+function handle(channel, listener) {
+  ipcMain.handle(channel, (event, ...args) => {
+    if (!allowedSender(event)) throw new Error("Недопустимый источник IPC-запроса.");
+    return listener(event, ...args);
+  });
+}
+
+function on(channel, listener) {
+  ipcMain.on(channel, (event, ...args) => {
+    if (allowedSender(event)) listener(event, ...args);
+  });
+}
+
+async function openExternalPowerShell(command, scriptPath) {
+  if (process.platform !== "win32") return { ok: false, error: "Функция доступна только в Windows." };
+  if (typeof command !== "string" || !command.trim() || /[\x00-\x1f\x7f]/.test(command)) return { ok: false, error: "Команда должна быть одной строкой без управляющих символов." };
+  const error = await checkRunScript(scriptPath);
+  if (error) return { ok: false, error };
+  // WriteConsoleInputW operates on the new console, not on the foreground window.
+  const nativeCode = [
+    'using System; using System.Runtime.InteropServices;',
+    'public static class PSWConsoleInput {',
+    '[StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] struct KeyEvent { public int Down; public ushort Repeat, VirtualKey, Scan; public char Character; public uint Control; }',
+    '[StructLayout(LayoutKind.Explicit, CharSet=CharSet.Unicode)] struct InputRecord { [FieldOffset(0)] public ushort Type; [FieldOffset(4)] public KeyEvent Key; }',
+    '[DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)] static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr security, uint creation, uint flags, IntPtr template);',
+    '[DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)] static extern bool WriteConsoleInputW(IntPtr handle, InputRecord[] records, uint count, out uint written);',
+    '[DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);',
+    'public static void Put(string text) {',
+    'IntPtr handle = CreateFileW("CONIN$", 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);',
+    'if (handle == new IntPtr(-1)) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());',
+    'try { InputRecord[] records = new InputRecord[text.Length * 2]; int i = 0; foreach (char ch in text) { InputRecord record = new InputRecord { Type = 1, Key = new KeyEvent { Down = 1, Repeat = 1, VirtualKey = 0xE7, Character = ch } };',
+    'InputRecord up = record; up.Key.Down = 0; records[i++] = record; records[i++] = up; } uint written; if (!WriteConsoleInputW(handle, records, (uint)records.Length, out written) || written != records.Length) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error()); } finally { CloseHandle(handle); }',
+    '} }',
+  ].join("\n");
+  const encoded = Buffer.from(command, "utf8").toString("base64");
+  const bootstrap = "$__pswText = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + encoded + "')); try { $ErrorActionPreference = 'Stop'; Add-Type -TypeDefinition @'\n" + nativeCode + "\n'@\n; [PSWConsoleInput]::Put($__pswText) } catch { Write-Warning $_.Exception.Message; Write-Host ('Команда для ручного ввода: ' + $__pswText) } finally { $ErrorActionPreference = 'Continue'; Remove-Variable __pswText -ErrorAction SilentlyContinue }";
+  const argument = Buffer.from(bootstrap, "utf16le").toString("base64");
+  if (argument.length > 28000) return { ok: false, error: "Команда слишком длинная для запуска внешней консоли." };
+  return new Promise((resolve) => {
+    execFile(shellInfo.shellExe, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference = 'Stop'; Start-Process -FilePath $env:PSW_SHELL -ArgumentList @('-NoLogo','-NoProfile','-NoExit','-EncodedCommand',$env:PSW_BOOTSTRAP) -WorkingDirectory $env:PSW_CWD"], {
+      env: { ...process.env, PSW_SHELL: shellInfo.shellExe, PSW_BOOTSTRAP: argument, PSW_CWD: getShellWorkingDirectory() },
+      timeout: 10000, windowsHide: true,
+    }, (err) => resolve(err ? { ok: false, error: err.message } : { ok: true }));
+  });
 }
 
 function createWindow() {
@@ -358,11 +451,16 @@ function createWindow() {
       preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
+      webSecurity: true,
     },
   });
 
-  const devUrl = process.env.VITE_DEV_SERVER_URL;
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  mainWindow.webContents.on("will-navigate", event => event.preventDefault());
+  mainWindow.webContents.on("will-attach-webview", event => event.preventDefault());
+  mainWindow.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
+  const devUrl = !app.isPackaged && process.env.VITE_DEV_SERVER_URL === "http://localhost:5173" ? process.env.VITE_DEV_SERVER_URL : null;
   if (devUrl) {
     mainWindow.loadURL(devUrl);
   } else {
@@ -379,8 +477,8 @@ app.whenReady().then(() => {
   createWindow();
   startPowerShellSession();
 
-  ipcMain.on("window:minimize", () => mainWindow?.minimize());
-  ipcMain.on("window:maximize", () => {
+  on("window:minimize", () => mainWindow?.minimize());
+  on("window:maximize", () => {
     if (!mainWindow) return;
     if (mainWindow.isMaximized()) {
       mainWindow.unmaximize();
@@ -388,10 +486,11 @@ app.whenReady().then(() => {
       mainWindow.maximize();
     }
   });
-  ipcMain.on("window:close", () => mainWindow?.close());
+  on("window:close", () => mainWindow?.close());
 
-  ipcMain.handle("dialog:pickTarget", async (_event, mode) => {
+  handle("dialog:pickTarget", async (_event, mode) => {
     if (!mainWindow) return null;
+    if (!["file", "directory"].includes(mode)) throw new Error("Неизвестный режим выбора пути.");
     const isFile = mode === "file";
     const result = await dialog.showOpenDialog(mainWindow, {
       title: isFile ? "Выберите файл" : "Выберите директорию",
@@ -402,10 +501,10 @@ app.whenReady().then(() => {
     return result.filePaths[0];
   });
 
-  ipcMain.handle("dialog:pickSaveOrOpenFile", async (_event, title) => {
+  handle("dialog:pickSaveOrOpenFile", async (_event, title) => {
     if (!mainWindow) return null;
     const result = await dialog.showSaveDialog(mainWindow, {
-      title: title || "Выберите файл",
+      title: typeof title === "string" ? title.slice(0, 300) : "Выберите файл",
       defaultPath: shellInfo.projectRoot,
       filters: [
         { name: "Текстовые файлы", extensions: ["txt", "log"] },
@@ -416,7 +515,7 @@ app.whenReady().then(() => {
     return result.filePath;
   });
 
-  ipcMain.handle("dialog:pickScriptFile", async () => {
+  handle("dialog:pickScriptFile", async () => {
     if (!mainWindow) return null;
     const scriptsDir = getBundledScriptsDir();
     const result = await dialog.showOpenDialog(mainWindow, {
@@ -432,83 +531,91 @@ app.whenReady().then(() => {
     return result.filePaths[0];
   });
 
-  ipcMain.handle("scripts:parse", async (_event, scriptPath) => {
-    await unblockFilesSilently([scriptPath]);
+  handle("scripts:parse", async (_event, scriptPath) => {
+    try { validateScriptPath(scriptPath); } catch (err) { return { ok: false, error: err.message, flags: [] }; }
     return parseScriptFile(scriptPath, shellInfo.shellExe);
   });
-
-  ipcMain.handle("scripts:bundled", async () => {
-    return loadBundledScripts();
+  handle("scripts:bundled", () => loadBundledScripts());
+  handle("clipboard:copy", (_event, text) => {
+    if (typeof text !== "string" || text.length > 1000000) return false;
+    try { clipboard.writeText(text); return true; } catch (_) { return false; }
   });
+  handle("scripts:status", (_event, scriptPath) => getScriptStatus(scriptPath));
+  handle("scripts:unblock", (_event, scriptPath) => unblockScript(scriptPath));
 
-  ipcMain.handle("scripts:unblock", async (_event, paths) => {
-    return unblockFilesSilently(paths);
-  });
+  handle("terminal:info", async () => shellInfo);
 
-  ipcMain.handle("terminal:info", async () => shellInfo);
-
-  ipcMain.handle("terminal:completePath", async (_event, payload) => {
+  handle("terminal:completePath", async (_event, payload) => {
     const token = payload && typeof payload.token === "string" ? payload.token : "";
     const isFirstToken = Boolean(payload && payload.isFirstToken);
     return completeFileSystemPath(token, isFirstToken);
   });
 
-  ipcMain.handle("terminal:run", async (_event, command) => {
-    if (!command || !String(command).trim()) {
-      return { ok: false, error: "Пустая команда" };
-    }
-    if (!psProcess || psProcess.killed) {
-      startPowerShellSession();
-    }
-
-    const b64 = Buffer.from(String(command), "utf8").toString("base64");
-    const singleLine =
-      `$global:LASTEXITCODE = 0; ` +
-      `try { ` +
-      `$__pswCmd = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${b64}')); ` +
-      `Invoke-Expression $__pswCmd ` +
-      `} catch { ` +
-      `[Console]::Error.WriteLine($_.Exception.Message); ` +
-      `$global:LASTEXITCODE = 1 ` +
-      `}; ` +
-      `try { [System.IO.Directory]::SetCurrentDirectory((Get-Location).ProviderPath) } catch {}; ` +
-      `Write-Output "${DONE_MARKER}|$global:LASTEXITCODE|$((Get-Location).Path)"\n`;
-
+  let runRequested = false;
+  let requestGeneration = 0;
+  handle("terminal:run", async (_event, command, scriptPath) => {
+    if (typeof command !== "string" || !command.trim() || command.length > 100000) return { ok: false, error: "Пустая или слишком длинная команда." };
+    if (runRequested || session?.pending) return { ok: false, error: "PowerShell уже выполняет команду." };
+    runRequested = true;
+    const generation = ++requestGeneration;
     try {
-      psProcess.stdin.write(singleLine);
+      const error = await checkRunScript(scriptPath);
+      if (error) return { ok: false, error };
+      if (generation !== requestGeneration) return { ok: false, error: "Выполнение отменено." };
+      const current = await waitForShell();
+      if (generation !== requestGeneration) return { ok: false, error: "Выполнение отменено." };
+      const marker = "__PSW_DONE_" + randomUUID();
+      const b64 = Buffer.from(command, "utf8").toString("base64");
+      current.pending = marker;
+      const line = "$global:LASTEXITCODE = 0; $__pswCode = 0; $__pswPreviousError = $Error[0]; try { $__pswCmd = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + b64 + "')); Invoke-Expression $__pswCmd; if (-not $? -or ($Error.Count -gt 0 -and $Error[0] -ne $__pswPreviousError)) { $__pswCode = 1 } elseif ($global:LASTEXITCODE -ne 0) { $__pswCode = $global:LASTEXITCODE } } catch { [Console]::Error.WriteLine($_.Exception.Message); $__pswCode = 1 }; try { [IO.Directory]::SetCurrentDirectory((Get-Location).ProviderPath) } catch {}; [Console]::WriteLine(); [Console]::WriteLine('" + marker + "|' + $__pswCode + '|' + (Get-Location).Path)\n";
+      current.child.stdin.write(line);
       return { ok: true };
     } catch (err) {
+      if (generation === requestGeneration) stopPowerShellProcessOnly();
       return { ok: false, error: err.message };
-    }
+    } finally { if (generation === requestGeneration) runRequested = false; }
   });
-
-  ipcMain.handle("terminal:stop", async () => {
+  handle("terminal:openExternal", (_event, command, scriptPath) => openExternalPowerShell(command, scriptPath));
+  handle("terminal:stop", async () => {
+    ++requestGeneration;
+    runRequested = false;
     stopPowerShellProcessOnly();
-    startPowerShellSession();
-    sendTerminalEvent({
-      type: "stderr",
-      text: "Выполнение прервано пользователем. Сессия PowerShell перезапущена.",
-    });
+    sendTerminalEvent({ type: "stderr", text: "Выполнение прервано пользователем. Сессия PowerShell перезапущена." });
     sendTerminalEvent({ type: "done", exitCode: 130, cwd: shellInfo.cwd });
+    startPowerShellSession();
   });
 
-  ipcMain.handle("store:load", async () => {
+  handle("store:load", async () => {
     const configPath = getConfigPath();
-    if (!fs.existsSync(configPath)) return null;
+    if (!fs.existsSync(configPath)) return { config: null };
     try {
-      const raw = fs.readFileSync(configPath, "utf8");
-      return JSON.parse(raw);
-    } catch (_) {
-      return null;
+      const config = JSON.parse(fs.readFileSync(configPath, "utf8"));
+      if (!isConfigValid(config)) throw new Error("Неизвестная или некорректная структура конфигурации.");
+      return { config };
+    } catch (err) {
+      const backup = configPath + ".invalid-" + Date.now();
+      try {
+        fs.renameSync(configPath, backup);
+        return { config: null, warning: "Не удалось загрузить конфигурацию: " + err.message + ". Исходный файл сохранён: " + backup };
+      } catch (backupErr) {
+        configWriteBlocked = true;
+        return { config: null, warning: "Не удалось загрузить и сохранить резервную копию конфигурации. Запись отключена: " + backupErr.message };
+      }
     }
   });
-
-  ipcMain.handle("store:save", async (_event, config) => {
+  handle("store:save", async (_event, config) => {
+    if (configWriteBlocked) return { ok: false, error: "Запись конфигурации отключена до перезапуска приложения." };
+    if (!isConfigValid(config)) return { ok: false, error: "Недопустимая конфигурация." };
     const configPath = getConfigPath();
+    const temp = configPath + "." + randomUUID() + ".tmp";
     try {
-      fs.writeFileSync(configPath, JSON.stringify(config, null, 2), "utf8");
-    } catch (_) {
-      // ignore write errors
+      fs.mkdirSync(path.dirname(configPath), { recursive: true });
+      fs.writeFileSync(temp, JSON.stringify(config, null, 2), { encoding: "utf8", flag: "wx" });
+      fs.renameSync(temp, configPath);
+      return { ok: true };
+    } catch (err) {
+      try { fs.rmSync(temp, { force: true }); } catch (_) { /* Preserve the original error. */ }
+      return { ok: false, error: err.message };
     }
   });
 });

@@ -240,7 +240,7 @@ function parseAnsiSegments(input: string): AnsiSegment[] {
 function buildInitialValuesForFlags(flags: Flag[]): Record<string, string | boolean> {
   return Object.fromEntries(
     flags.map((flag) => {
-      if (flag.type === "toggle") return [flag.id, false];
+      if (flag.type === "toggle") return [flag.id, flag.isBoolParam ? "" : false];
       if (flag.type === "select") {
         const def =
           typeof flag.defaultValue === "string" && flag.defaultValue
@@ -253,12 +253,8 @@ function buildInitialValuesForFlags(flags: Flag[]): Record<string, string | bool
   );
 }
 
-function escapePsString(val: string): string {
-  return val.replace(/"/g, '`"');
-}
-
-function needsPsQuoting(scriptPath: string): boolean {
-  return /[\s'"`$&#;(){}\[\],|<>@]/.test(scriptPath);
+function quotePsString(val: string): string {
+  return "'" + val.replace(/['\u2018-\u201b]/g, "$&$&") + "'";
 }
 
 function getExclusiveSwitchSet(flag: Flag, defaultSet?: string): string | null {
@@ -760,8 +756,12 @@ export default function App() {
   const [formError, setFormError] = useState("");
   const [isParsing, setIsParsing] = useState(false);
   const [unblockNotice, setUnblockNotice] = useState("");
+  const [blockedPaths, setBlockedPaths] = useState<Record<string, boolean>>({});
+  const [configNotice, setConfigNotice] = useState("");
+  const [parseNotice, setParseNotice] = useState("");
 
   const nextEntryId = useRef(1);
+  const runRequestRef = useRef(0);
   const terminalScrollRef = useRef<HTMLDivElement | null>(null);
   const manualInputRef = useRef<HTMLInputElement | null>(null);
   const manualFormRef = useRef<HTMLFormElement | null>(null);
@@ -863,7 +863,7 @@ export default function App() {
     const activeVals = values[active.id] ?? {};
     for (const flag of active.flags) {
       const exclusiveSet = getExclusiveSwitchSet(flag, active.defaultParameterSet);
-      if (exclusiveSet && activeVals[flag.id]) {
+      if (exclusiveSet && (activeVals[flag.id] === true || activeVals[flag.id] === "true" || activeVals[flag.id] === "false")) {
         return exclusiveSet;
       }
     }
@@ -884,7 +884,9 @@ export default function App() {
         }
 
         try {
-          const saved = await api.loadConfig();
+          const loaded = await api.loadConfig();
+          const saved = loaded.config;
+          if (!cancelled && loaded.warning) setConfigNotice(loaded.warning);
           const bundled = await api.getBundledScripts();
 
           if (!cancelled) {
@@ -967,8 +969,9 @@ export default function App() {
               );
             }
           }
-        } catch {
-          // ignore
+        } catch (err) {
+          if (!cancelled) setConfigNotice("Не удалось загрузить конфигурацию: " + String(err));
+          return;
         }
       }
       if (!cancelled) setConfigLoaded(true);
@@ -988,7 +991,7 @@ export default function App() {
       colors,
       promptMode,
       collapsedGroups,
-    });
+    }).then((res) => { if (!res.ok) setConfigNotice(prev => prev || res.error || "Не удалось сохранить настройки."); }).catch((err) => setConfigNotice(String(err)));
   }, [api, appScripts, colors, promptMode, collapsedGroups, configLoaded]);
 
   // Subscribe to embedded PowerShell events
@@ -1023,6 +1026,7 @@ export default function App() {
       }
       if (event.type === "done") {
         setShellInfo((prev) => ({ ...prev, cwd: event.cwd || prev.cwd }));
+        if (event.exitCode !== 0 && event.exitCode !== 130) setEntries((prev) => [...prev, { id: nextEntryId.current++, kind: "system", text: `Команда завершилась с кодом ${event.exitCode}.` }]);
         setIsRunning(false);
       }
     });
@@ -1039,10 +1043,12 @@ export default function App() {
 
   // Auto-refresh flags when switching to a script with a real file path
   useEffect(() => {
+    setParseNotice("");
     if (!api || !active || !active.sourcePath) return;
     let cancelled = false;
     void api.parseScript(active.sourcePath).then((res) => {
-      if (cancelled || !res.ok) return;
+      if (cancelled) return;
+      if (!res.ok) { setParseNotice(res.error || "Не удалось прочитать параметры."); return; }
       setAppScripts((prev) =>
         prev.map((item) => {
           if (item.id !== active.id) return item;
@@ -1065,46 +1071,51 @@ export default function App() {
         }
         return { ...prev, [active.id]: merged };
       });
-    });
+    }).catch((err) => { if (!cancelled) setParseNotice(String(err)); });
     return () => {
       cancelled = true;
     };
   }, [api, active?.id, active?.sourcePath]);
 
   // Real-time command generation for selected script (empty when no script is selected)
-  const command = useMemo(() => {
-    if (!active) return "";
-
-    let scriptRef: string;
-    if (active.sourcePath) {
-      scriptRef = needsPsQuoting(active.sourcePath)
-        ? `& "${escapePsString(active.sourcePath)}"`
-        : active.sourcePath;
-    } else {
-      scriptRef = `.\\scripts\\${active.file}`;
-    }
-
-    const parts: string[] = [scriptRef];
+  const commandState = useMemo(() => {
+    if (!active) return { text: "", error: "" };
+    const scriptPath = active.sourcePath || ".\\scripts\\" + active.file;
+    if (/[\x00-\x1f\x7f]/.test(scriptPath)) return { text: "", error: "Недопустимый символ в пути к скрипту." };
+    const parts = ["& " + quotePsString(scriptPath)];
     const activeVals = values[active.id] ?? {};
-
-    active.flags.forEach((flag) => {
-      if (!isCompatibleWithSet(flag.parameterSets, activeParameterSet)) return;
+    for (const flag of active.flags) {
+      if (!isCompatibleWithSet(flag.parameterSets, activeParameterSet)) continue;
+      if (!/^-[\p{L}_][\p{L}\p{N}_-]*$/u.test(flag.name)) return { text: "", error: "Неподдерживаемое имя параметра: " + flag.name };
       const value = activeVals[flag.id];
-
       if (flag.type === "toggle") {
-        if (value) {
-          parts.push(flag.isBoolParam ? `${flag.name} $true` : flag.name);
-        }
-      } else if (typeof value === "string" && value.trim() !== "") {
-        const trimmed = value.trim();
-        const formatted =
-          flag.type === "number" ? trimmed : `"${escapePsString(trimmed)}"`;
-        parts.push(`${flag.name} ${formatted}`);
+        if (flag.isBoolParam) {
+          if (value === "true" || value === "false") parts.push(flag.name + ":$" + value);
+          else if (flag.mandatory || flag.mandatoryInSets?.includes(activeParameterSet)) return { text: "", error: "Выберите значение обязательного параметра " + flag.name };
+        } else if (value === true) parts.push(flag.name);
+      } else if (typeof value === "string" && value !== "") {
+        if (/[\x00-\x1f\x7f]/.test(value)) return { text: "", error: "Недопустимый управляющий символ: " + flag.name };
+        if (flag.type === "number") {
+          const number = value.trim();
+          if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(number) || !Number.isFinite(Number(number))) return { text: "", error: "Некорректное число: " + flag.name };
+          parts.push(flag.name + " " + number);
+        } else parts.push(flag.name + " " + quotePsString(value));
       }
-    });
-
-    return parts.join(" ");
+    }
+    return { text: parts.join(" "), error: "" };
   }, [active, values, activeParameterSet]);
+  const command = commandState.text;
+
+  // Refresh download-zone information on opening Settings and when scripts change.
+  useEffect(() => {
+    if (!api || !settingsOpen) return;
+    let cancelled = false;
+    void Promise.all(appScripts.filter(s => s.sourcePath).map(async s => {
+      try { const result = await api.getScriptStatus(s.sourcePath); return [s.sourcePath, result.ok && result.blocked] as const; }
+      catch { return [s.sourcePath, false] as const; }
+    })).then(results => { if (!cancelled) setBlockedPaths(Object.fromEntries(results)); });
+    return () => { cancelled = true; };
+  }, [api, settingsOpen, appScripts]);
 
   // Automatically route keyboard typing into manual command input when focus is not in an editable field
   useEffect(() => {
@@ -1392,12 +1403,12 @@ export default function App() {
     setValues((current) => {
       const nextForScript = { ...(current[active.id] ?? {}), [flag.id]: value };
       const exclusiveSet = getExclusiveSwitchSet(flag, active.defaultParameterSet);
-      if (exclusiveSet && value === true) {
+      if (exclusiveSet && (value === true || value === "true" || value === "false")) {
         for (const other of active.flags) {
           if (other.id === flag.id) continue;
           const otherSet = getExclusiveSwitchSet(other, active.defaultParameterSet);
           if (otherSet && otherSet !== exclusiveSet) {
-            nextForScript[other.id] = false;
+            nextForScript[other.id] = other.isBoolParam ? "" : false;
           }
         }
       }
@@ -1419,6 +1430,7 @@ export default function App() {
         // ignore
       }
     }
+    if (!ok) return;
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1600);
   }
@@ -1428,7 +1440,7 @@ export default function App() {
     setShowBanner(false);
   }
 
-  async function executeInTerminal(cmdText: string) {
+  async function executeInTerminal(cmdText: string, scriptPath?: string) {
     const trimmed = cmdText.trim();
     if (!trimmed) return;
 
@@ -1454,19 +1466,17 @@ export default function App() {
       return;
     }
 
+    const request = ++runRequestRef.current;
     setIsRunning(true);
-    const res = await api.runCommand(trimmed);
-    if (!res.ok) {
-      setEntries((prev) => [
-        ...prev,
-        {
-          id: nextEntryId.current++,
-          kind: "stderr",
-          text: res.error || "Не удалось выполнить команду",
-        },
-      ]);
-      setIsRunning(false);
+    try {
+      const res = await api.runCommand(trimmed, scriptPath);
+      if (request !== runRequestRef.current || res.ok) return;
+      setEntries((prev) => [...prev, { id: nextEntryId.current++, kind: "system", text: res.error || "Не удалось выполнить команду" }]);
+    } catch (err) {
+      if (request !== runRequestRef.current) return;
+      setEntries((prev) => [...prev, { id: nextEntryId.current++, kind: "stderr", text: String(err) }]);
     }
+    setIsRunning(false);
   }
 
   function setManualInputAndCaret(nextValue: string, caretPos?: number) {
@@ -1583,11 +1593,27 @@ export default function App() {
   // "Выполнить" runs ONLY the program-built script command
   async function handleRunButton() {
     if (isRunning && api) {
-      await api.stopCommand();
+      ++runRequestRef.current;
+      try { await api.stopCommand(); }
+      catch (err) {
+        setEntries(prev => [...prev, { id: nextEntryId.current++, kind: "stderr", text: String(err) }]);
+        setIsRunning(false);
+      }
       return;
     }
-    if (!active || !command) return;
-    await executeInTerminal(command);
+    if (!active || !command || parseNotice) return;
+    if (api && !active.sourcePath) { setParseNotice("Файл скрипта не найден."); return; }
+    await executeInTerminal(command, active.sourcePath || undefined);
+  }
+
+  async function handleOpenPowerShell() {
+    if (!api || !active?.sourcePath || !command || parseNotice) return;
+    try {
+      const result = await api.openPowerShell(command, active.sourcePath);
+      if (!result.ok) setEntries(prev => [...prev, { id: nextEntryId.current++, kind: "system", text: result.error || "Не удалось открыть PowerShell." }]);
+    } catch (err) {
+      setEntries(prev => [...prev, { id: nextEntryId.current++, kind: "stderr", text: String(err) }]);
+    }
   }
 
   async function handleBrowsePathFlag(flag: Flag) {
@@ -1812,7 +1838,8 @@ export default function App() {
   async function handleReparseScript(script: ScriptItem) {
     if (!api || !script.sourcePath) return;
     const parsed = await api.parseScript(script.sourcePath);
-    if (!parsed.ok) return;
+    if (!parsed.ok) { setUnblockNotice(parsed.error || "Не удалось прочитать параметры."); return; }
+    if (script.id === activeId) setParseNotice("");
     setAppScripts((current) =>
       current.map((item) =>
         item.id === script.id
@@ -1831,16 +1858,13 @@ export default function App() {
     }));
   }
 
-  async function handleUnblockAll() {
-    if (!api) return;
-    const paths = appScripts.map((s) => s.sourcePath).filter(Boolean);
-    const res = await api.unblockScripts(paths);
-    setUnblockNotice(
-      res.ok
-        ? `Выполнен Unblock-File для скриптов (${res.count})`
-        : `Ошибка Unblock-File: ${res.error}`,
-    );
-    window.setTimeout(() => setUnblockNotice(""), 3200);
+  async function handleUnblockScript(script: ScriptItem) {
+    if (!api || !script.sourcePath) return;
+    try {
+      const result = await api.unblockScript(script.sourcePath);
+      setUnblockNotice(result.ok && !result.blocked ? "Скрипт разблокирован: " + script.title : result.error || "Не удалось разблокировать скрипт.");
+      if (result.ok) setBlockedPaths(prev => ({ ...prev, [script.sourcePath]: result.blocked }));
+    } catch (err) { setUnblockNotice(String(err)); }
   }
 
   const themeStyle = {
@@ -2233,11 +2257,19 @@ export default function App() {
               />
             </form>
 
+            {(configNotice || parseNotice || commandState.error) && (
+              <div className="workbench-notice" role="status">{[configNotice, parseNotice, commandState.error].filter(Boolean).join("\n")}</div>
+            )}
             <div className="terminal-status">
+              <button className="utility-btn open-powershell-btn" type="button"
+                disabled={!api || !active?.sourcePath || !command || Boolean(parseNotice) || isRunning}
+                onClick={() => void handleOpenPowerShell()}>
+                <Icon name="terminal" size={14} /> Открыть в PowerShell
+              </button>
               <button
                 className={`run-button status-run-button ${isRunning ? "running" : ""}`}
                 onClick={handleRunButton}
-                disabled={!isRunning && !command}
+                disabled={!isRunning && (!command || Boolean(parseNotice))}
               >
                 <Icon name={isRunning ? "stop" : "play"} size={14} />{" "}
                 {isRunning ? "Остановить" : "Выполнить"}
@@ -2281,7 +2313,7 @@ export default function App() {
               </div>
             )}
             {active?.flags.map((flag) => {
-              const value = values[active.id]?.[flag.id] ?? (flag.type === "toggle" ? false : "");
+              const value = values[active.id]?.[flag.id] ?? (flag.type === "toggle" && !flag.isBoolParam ? false : "");
               const exclusiveSet = getExclusiveSwitchSet(flag, active.defaultParameterSet);
               const compatible =
                 exclusiveSet !== null || isCompatibleWithSet(flag.parameterSets, activeParameterSet);
@@ -2290,6 +2322,21 @@ export default function App() {
                 (Boolean(activeParameterSet) &&
                   Boolean(flag.mandatoryInSets?.includes(activeParameterSet)));
 
+              if (flag.type === "toggle" && flag.isBoolParam) {
+                return (
+                  <label className={"field-group " + (!compatible ? "param-disabled" : "")} key={flag.id}>
+                    <span className="field-label"><strong>{flag.name}{isMandatoryNow ? <em className="req-star"> *</em> : null}</strong></span>
+                    <small>{stripDefaultHints(flag.description)}</small>
+                    <div className="select-wrap">
+                      <select disabled={!compatible} value={typeof value === "string" ? value : ""} onChange={(event) => updateValue(flag, event.target.value)}>
+                        <option value="">По умолчанию</option>
+                        <option value="true">$true</option>
+                        <option value="false">$false</option>
+                      </select>
+                    </div>
+                  </label>
+                );
+              }
               if (flag.type === "toggle") {
                 return (
                   <label
@@ -2298,7 +2345,7 @@ export default function App() {
                   >
                     <span>
                       <strong>
-                        {flag.label} <code>{flag.name}</code>
+                        {flag.name}{isMandatoryNow ? <em className="req-star"> *</em> : null}
                       </strong>
                       <small>{stripDefaultHints(flag.description)}</small>
                     </span>
@@ -2346,14 +2393,9 @@ export default function App() {
                   >
                     <span className="field-label">
                       <strong>
-                        {flag.isPrimaryPath
-                          ? active.kind === "inspect"
-                            ? "Путь к файлу"
-                            : "Путь к директории"
-                          : flag.label}
+                        {flag.name}
                         {isMandatoryNow ? <em className="req-star"> *</em> : null}
                       </strong>
-                      <code>{flag.name}</code>
                     </span>
                     <small>{stripDefaultHints(flag.description)}</small>
                     <div
@@ -2396,10 +2438,9 @@ export default function App() {
                 >
                   <span className="field-label">
                     <strong>
-                      {flag.label}
+                      {flag.name}
                       {isMandatoryNow ? <em className="req-star"> *</em> : null}
                     </strong>
-                    <code>{flag.name}</code>
                   </span>
                   <small>{stripDefaultHints(flag.description)}</small>
                   {flag.type === "select" ? (
@@ -2541,15 +2582,6 @@ export default function App() {
                       <span className="settings-count">{appScripts.length}</span>
                     </div>
 
-                    <div className="settings-utility-bar">
-                      <button
-                        type="button"
-                        className="utility-btn"
-                        onClick={() => void handleUnblockAll()}
-                      >
-                        <Icon name="unlock" size={14} /> Разблокировать все (Unblock-File)
-                      </button>
-                    </div>
                     {unblockNotice && <div className="unblock-notice">{unblockNotice}</div>}
 
                     <div className="connected-scripts">
@@ -2579,6 +2611,11 @@ export default function App() {
                               </small>
                             </div>
                             <div className="script-row-actions">
+                              {blockedPaths[script.sourcePath] && (
+                                <button title="Разблокировать скрипт (Unblock-File)" aria-label="Разблокировать скрипт" onClick={() => void handleUnblockScript(script)}>
+                                  <Icon name="unlock" size={14} />
+                                </button>
+                              )}
                               <button
                                 title={script.hidden ? "Показать в списке" : "Скрыть из списка"}
                                 onClick={() => toggleScriptHidden(script.id)}

@@ -2,7 +2,7 @@
   "name": "ps-workbench",
   "productName": "PS Workbench",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "dr.technic",
   "description": "Desktop PowerShell script builder and runner",
   "type": "module",
@@ -12,7 +12,8 @@
     "dev": "concurrently -k \"vite --port 5173 --strictPort\" \"wait-on http://localhost:5173 && cross-env VITE_DEV_SERVER_URL=http://localhost:5173 electron .\"",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
-    "build:exe": "vite build && electron-builder --win"
+    "build:exe": "npm run build && electron-builder --win",
+    "test": "node --test tests/regression.test.cjs"
   },
   "dependencies": {
     "react": "^19.0.0",
@@ -26,7 +27,7 @@
     "@vitejs/plugin-react": "^6.0.0",
     "concurrently": "^9.1.0",
     "cross-env": "^7.0.3",
-    "electron": "^35.0.0",
+    "electron": "35.7.5",
     "electron-builder": "^25.1.8",
     "tailwindcss": "^4.0.0",
     "typescript": "^5.7.0",
@@ -38,7 +39,7 @@
     "productName": "PS Workbench",
     "copyright": "Copyright © 2026 dr.technic",
     "electronDist": "node_modules/electron/dist",
-    "electronVersion": "45.4.1",
+    "electronVersion": "35.7.5",
     "directories": {
       "output": "release"
     },
@@ -65,5 +66,8 @@
       "oneClick": false,
       "allowToChangeInstallationDirectory": true
     }
+  },
+  "engines": {
+    "node": "^20.19.0 || >=22.12.0"
   }
 }

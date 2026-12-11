@@ -1721,3 +1721,26 @@
     #ff0000 100%
   );
 }
+
+
+.terminal-status {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.open-powershell-btn {
+  margin-right: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+.open-powershell-btn:disabled { opacity: .5; cursor: not-allowed; }
+.workbench-notice {
+  color: var(--color-warning);
+  padding: 6px 12px;
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

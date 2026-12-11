@@ -61,7 +61,7 @@ function mapTypeAndOptions(typeName, validateSet) {
   if (Array.isArray(validateSet) && validateSet.length > 0) {
     return { type: "select", options: validateSet, isBoolParam: false };
   }
-  const t = (typeName || "").toLowerCase();
+  const t = (typeName || "").toLowerCase().replace(/^system\./, "");
   if (t.includes("switch")) {
     return { type: "toggle", isBoolParam: false };
   }
@@ -403,6 +403,11 @@ $scriptFile = $env:PSW_PARSE_TARGET
 $tokens = $null
 $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($scriptFile, [ref]$tokens, [ref]$errors)
+if ($errors.Count -gt 0) {
+  $messages = @($errors | ForEach-Object { 'Строка {0}, столбец {1}: {2}' -f $_.Extent.StartLineNumber, $_.Extent.StartColumnNumber, $_.Message })
+  [PSCustomObject]@{ ParseError = ($messages -join [Environment]::NewLine) } | ConvertTo-Json -Compress
+  exit 0
+}
 $rawContent = Get-Content -LiteralPath $scriptFile -Raw -Encoding UTF8
 
 $customTitle = ''
@@ -416,8 +421,8 @@ if ($rawContent -match '(?im)^#\\s*PSWorkbench:Target\\s*=\\s*(\\w+)$') {
 }
 
 $bodyTargetHint = ''
-$hasLeafCheck = $rawContent -match '(?i)-PathType\s+Leaf\b'
-$hasContainerCheck = $rawContent -match '(?i)-PathType\s+Container\b'
+$hasLeafCheck = $rawContent -match '(?i)-PathType\\s+Leaf\\b'
+$hasContainerCheck = $rawContent -match '(?i)-PathType\\s+Container\\b'
 if ($hasLeafCheck -and -not $hasContainerCheck) {
   $bodyTargetHint = 'file'
 } elseif ($hasContainerCheck) {
@@ -574,6 +579,10 @@ if ($paramHelp.ContainsKey('whatif')) { $whatIfHelp = $paramHelp['whatif'] }
         if (!err && stdout && stdout.trim()) {
           try {
             const parsed = JSON.parse(stdout.trim());
+            if (parsed.ParseError) {
+              resolve({ ok: false, error: parsed.ParseError, flags: [] });
+              return;
+            }
             resolve(buildResultFromRaw(parsed));
             return;
           } catch (_) {
@@ -581,16 +590,7 @@ if ($paramHelp.ContainsKey('whatif')) { $whatIfHelp = $paramHelp['whatif'] }
           }
         }
 
-        try {
-          const content = fs.readFileSync(scriptPath, "utf8");
-          resolve(parseWithRegexFallback(content));
-        } catch (readErr) {
-          resolve({
-            ok: false,
-            error: `Не удалось прочитать файл: ${readErr.message}`,
-            flags: [],
-          });
-        }
+        resolve({ ok: false, error: err ? `Не удалось выполнить AST-анализ: ${err.message}` : "PowerShell вернул некорректные данные AST", flags: [] });
       },
     );
   });
