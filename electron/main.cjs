@@ -441,7 +441,11 @@ async function openExternalPowerShell(command, scriptPath) {
 }
 
 function createWindow() {
+  const iconPath = app.isPackaged
+    ? path.join(process.resourcesPath, "build", "icon.ico")
+    : path.join(__dirname, "..", "build", "icon.ico");
   mainWindow = new BrowserWindow({
+    ...(fs.existsSync(iconPath) ? { icon: iconPath } : {}),
     width: 1280,
     height: 800,
     minWidth: 1100,

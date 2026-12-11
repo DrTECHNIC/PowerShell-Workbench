@@ -2240,14 +2240,16 @@ export default function App() {
                 );
               })}
 
-              <div className="command-line">
-                <span className="prompt">PS</span>
-                {" "}
-                <span className="prompt-path">{promptSuffix}&gt;</span>
-                {" "}
-                {displayCommand ? <code>{displayCommand}</code> : null}
-                <span className="cursor" />
-              </div>
+              {!isRunning && (
+                <div className="command-line">
+                  <span className="prompt">PS</span>
+                  {" "}
+                  <span className="prompt-path">{promptSuffix}&gt;</span>
+                  {" "}
+                  {displayCommand ? <code>{displayCommand}</code> : null}
+                  <span className="cursor" />
+                </div>
+              )}
             </div>
 
             {showManualInput && (

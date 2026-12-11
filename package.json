@@ -2,7 +2,7 @@
   "name": "ps-workbench",
   "productName": "PS Workbench",
   "private": true,
-  "version": "1.1.1",
+  "version": "1.2.0",
   "author": "dr.technic",
   "description": "Desktop PowerShell script builder and runner",
   "type": "module",
@@ -54,10 +54,17 @@
         "filter": [
           "**/*.ps1"
         ]
+      },
+      {
+        "from": ".",
+        "to": ".",
+        "filter": [
+          "build/icon.ico"
+        ]
       }
     ],
     "win": {
-      "signAndEditExecutable": false,
+      "signAndEditExecutable": true,
       "target": [
         "portable"
       ]

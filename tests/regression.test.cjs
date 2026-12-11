@@ -154,3 +154,44 @@ test('Настройка видимости строки ввода приним
   assert.equal(validate({ showManualInput: true }), true);
   assert.equal(validate({ showManualInput: 'false' }), false);
 });
+
+test('Предпросмотр команды скрыт до завершения выполнения', () => {
+  const preview = findNode(app, n => ts.isJsxElement(n) && n.openingElement.attributes.properties.some(a => ts.isJsxAttribute(a) && a.name.getText(app) === 'className' && a.initializer?.getText(app) === '"command-line"'));
+  assert.ok(preview, 'Не найдена строка предпросмотра');
+  let guard = preview.parent;
+  if (ts.isParenthesizedExpression(guard)) guard = guard.parent;
+  assert.ok(ts.isBinaryExpression(guard), 'Предпросмотр должен зависеть от состояния выполнения');
+  const render = ts.transpileModule('const render = (isRunning, displayCommand, promptSuffix) => (' + guard.getText(app) + ');', {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React },
+    fileName: 'preview.tsx',
+  }).outputText;
+  const React = { createElement: (tag, props, ...children) => ({ tag, props, children }) };
+  const run = vm.runInNewContext(render + '\nrender;', { React });
+  assert.equal(run(true, 'next.ps1', 'Workbench'), false);
+  assert.equal(run(true, '', 'Workbench'), false);
+  const idle = run(false, 'next.ps1', 'Workbench');
+  assert.equal(idle.props.className, 'command-line');
+  assert.ok(JSON.stringify(idle).includes('next.ps1'));
+  assert.equal(run(false, '', 'Workbench').props.className, 'command-line');
+});
+
+test('Иконка окна необязательна и определяется по месту запуска', () => {
+  const start = main.indexOf('function createWindow() {');
+  const end = main.indexOf('\n  });', start);
+  assert.ok(start >= 0 && end > start);
+  const create = main.slice(start, end + '\n  });'.length) + '\n}';
+  for (const isPackaged of [false, true]) {
+    for (const exists of [false, true]) {
+      let options;
+      const context = {
+        app: { isPackaged }, path, __dirname: path.join(root, 'electron'),
+        process: { resourcesPath: path.join(root, 'resources') },
+        fs: { existsSync: () => exists }, mainWindow: null,
+        BrowserWindow: function (value) { options = value; },
+      };
+      vm.runInNewContext(create + '\ncreateWindow();', context);
+      if (!exists) assert.equal(options.icon, undefined);
+      else assert.equal(options.icon, path.join(root, ...(isPackaged ? ['resources', 'build', 'icon.ico'] : ['build', 'icon.ico'])));
+    }
+  }
+});
