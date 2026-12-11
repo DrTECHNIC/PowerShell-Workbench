@@ -127,3 +127,30 @@ test('Конфигурация проверяется до записи', () => 
   assert.equal(validate({ scripts: [null] }), false);
   assert.equal(validate({ colors: { accent: 'invalid' } }), false);
 });
+
+
+test('Путь с пробелами заключён в кавычки; обычный путь запускается без оператора вызова', () => {
+  const source = script([]);
+  source.sourcePath = 'C:\\Additional\\Projects\\PS Workbench\\scripts\\hello.ps1';
+  const executable = build(source, {}, '').text;
+  assert.equal(executable, "& 'C:\\Additional\\Projects\\PS Workbench\\scripts\\hello.ps1'");
+  const declaration = findNode(app, n => ts.isVariableDeclaration(n) && n.name.getText(app) === 'displayCommand');
+  assert.ok(declaration?.initializer);
+  const display = command => vm.runInNewContext(declaration.initializer.getText(app), { command });
+  assert.equal(display(executable), "'C:\\Additional\\Projects\\PS Workbench\\scripts\\hello.ps1'");
+  assert.equal(display("C:\\Scripts\\hello.ps1"), "C:\\Scripts\\hello.ps1");
+  assert.equal(display("& 'C:\\Scripts\\$name.ps1' -Enabled:$false"), "'C:\\Scripts\\$name.ps1' -Enabled:$false");
+  source.sourcePath = 'C:\\Scripts\\hello.ps1';
+  assert.equal(build(source, {}, '').text, source.sourcePath);
+  source.sourcePath = 'C:\\Scripts\\$name.ps1';
+  assert.equal(build(source, {}, '').text, "& 'C:\\Scripts\\$name.ps1'");
+});
+
+test('Настройка видимости строки ввода принимает только boolean', () => {
+  const start = main.indexOf('function isConfigValid(');
+  const end = main.indexOf('function allowedSender(', start);
+  const validate = vm.runInNewContext(main.slice(start, end) + '\nisConfigValid;');
+  assert.equal(validate({ showManualInput: false }), true);
+  assert.equal(validate({ showManualInput: true }), true);
+  assert.equal(validate({ showManualInput: 'false' }), false);
+});

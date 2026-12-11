@@ -612,6 +612,12 @@ function Icon({ name, size = 18 }: { name: string; size?: number }) {
         <path d="M21 3v6h-6" />
       </>
     ),
+    lock: (
+      <>
+        <rect x="4" y="11" width="16" height="10" rx="2" />
+        <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+      </>
+    ),
     unlock: (
       <>
         <rect x="4" y="11" width="16" height="10" rx="2" />
@@ -711,6 +717,7 @@ export default function App() {
   );
   const [colors, setColors] = useState<ThemeColors>(defaultColors);
   const [promptMode, setPromptMode] = useState<PromptMode>("name");
+  const [showManualInput, setShowManualInput] = useState(false);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [configLoaded, setConfigLoaded] = useState(false);
 
@@ -743,6 +750,7 @@ export default function App() {
 
   // Settings modal state
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [scriptFormOpen, setScriptFormOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<"scripts" | "terminal" | "colors">(
     "scripts",
   );
@@ -893,6 +901,7 @@ export default function App() {
             if (saved?.colors) {
               setColors({ ...defaultColors, ...saved.colors });
             }
+            setShowManualInput(saved?.showManualInput === true);
             if (saved?.promptMode === "name" || saved?.promptMode === "path") {
               setPromptMode(saved.promptMode);
             }
@@ -990,9 +999,10 @@ export default function App() {
       scripts: appScripts,
       colors,
       promptMode,
+      showManualInput,
       collapsedGroups,
     }).then((res) => { if (!res.ok) setConfigNotice(prev => prev || res.error || "Не удалось сохранить настройки."); }).catch((err) => setConfigNotice(String(err)));
-  }, [api, appScripts, colors, promptMode, collapsedGroups, configLoaded]);
+  }, [api, appScripts, colors, promptMode, showManualInput, collapsedGroups, configLoaded]);
 
   // Subscribe to embedded PowerShell events
   useEffect(() => {
@@ -1082,7 +1092,8 @@ export default function App() {
     if (!active) return { text: "", error: "" };
     const scriptPath = active.sourcePath || ".\\scripts\\" + active.file;
     if (/[\x00-\x1f\x7f]/.test(scriptPath)) return { text: "", error: "Недопустимый символ в пути к скрипту." };
-    const parts = ["& " + quotePsString(scriptPath)];
+    const barePath = /^(?:[A-Za-z]:[\\/]|\\\\|\.\.?[\\/])[\p{L}\p{N}\p{M}_.:\\/-]+$/u.test(scriptPath);
+    const parts = [barePath ? scriptPath : "& " + quotePsString(scriptPath)];
     const activeVals = values[active.id] ?? {};
     for (const flag of active.flags) {
       if (!isCompatibleWithSet(flag.parameterSets, activeParameterSet)) continue;
@@ -1105,6 +1116,7 @@ export default function App() {
     return { text: parts.join(" "), error: "" };
   }, [active, values, activeParameterSet]);
   const command = commandState.text;
+  const displayCommand = command.replace(/^& /, "");
 
   // Refresh download-zone information on opening Settings and when scripts change.
   useEffect(() => {
@@ -1120,7 +1132,7 @@ export default function App() {
   // Automatically route keyboard typing into manual command input when focus is not in an editable field
   useEffect(() => {
     function handleGlobalKeyDown(event: KeyboardEvent) {
-      if (settingsOpen || renamingGroupId || isRunning) return;
+      if (!showManualInput || settingsOpen || renamingGroupId || isRunning) return;
       if (event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return;
 
       const activeEl = document.activeElement as HTMLElement | null;
@@ -1155,7 +1167,7 @@ export default function App() {
 
     window.addEventListener("keydown", handleGlobalKeyDown);
     return () => window.removeEventListener("keydown", handleGlobalKeyDown);
-  }, [settingsOpen, renamingGroupId, isRunning, manualInput]);
+  }, [showManualInput, settingsOpen, renamingGroupId, isRunning, manualInput]);
 
   // Sidebar LMB Drag & Drop hit-testing and mouse listeners (for both scripts and groups)
   const computeDropTarget = useCallback(
@@ -1440,7 +1452,7 @@ export default function App() {
     setShowBanner(false);
   }
 
-  async function executeInTerminal(cmdText: string, scriptPath?: string) {
+  async function executeInTerminal(cmdText: string, scriptPath?: string, displayText?: string) {
     const trimmed = cmdText.trim();
     if (!trimmed) return;
 
@@ -1451,7 +1463,7 @@ export default function App() {
 
     setEntries((prev) => [
       ...prev,
-      { id: nextEntryId.current++, kind: "command", promptSuffix, text: trimmed },
+      { id: nextEntryId.current++, kind: "command", promptSuffix, text: displayText ?? trimmed },
     ]);
 
     if (!api) {
@@ -1603,7 +1615,7 @@ export default function App() {
     }
     if (!active || !command || parseNotice) return;
     if (api && !active.sourcePath) { setParseNotice("Файл скрипта не найден."); return; }
-    await executeInTerminal(command, active.sourcePath || undefined);
+    await executeInTerminal(command, active.sourcePath || undefined, displayCommand);
   }
 
   async function handleOpenPowerShell() {
@@ -1673,8 +1685,17 @@ export default function App() {
     );
   }
 
+  useEffect(() => {
+    if (!settingsOpen || !scriptFormOpen) return;
+    const dialog = document.getElementById("script-editor-dialog");
+    dialog?.focus();
+    return () => { document.getElementById("add-script-trigger")?.focus(); };
+  }, [settingsOpen, scriptFormOpen]);
+
   // Settings: script CRUD
   function resetScriptForm() {
+    setScriptFormOpen(false);
+    setIsDraggingScriptFile(false);
     setEditingScriptId(null);
     setFormTitle("");
     setFormPath("");
@@ -1687,6 +1708,7 @@ export default function App() {
 
   function startEditScript(script: ScriptItem) {
     if (isProtectedHello(script)) return;
+    setScriptFormOpen(true);
     setEditingScriptId(script.id);
     setFormTitle(script.title);
     setFormPath(script.sourcePath);
@@ -1726,6 +1748,7 @@ export default function App() {
   }
 
   async function handleSaveScript() {
+    if (isParsing) return;
     if (editingScriptId === "bundled-hello") return;
 
     const cleanPath = formPath.trim().replace(/^"|"$/g, "");
@@ -1749,7 +1772,13 @@ export default function App() {
     let inferredKind: "rename" | "inspect" | undefined;
 
     if (api) {
-      const parsed = await api.parseScript(cleanPath);
+      let parsed: Awaited<ReturnType<typeof api.parseScript>>;
+      try { parsed = await api.parseScript(cleanPath); }
+      catch (err) {
+        setIsParsing(false);
+        setFormError(String(err));
+        return;
+      }
       if (!parsed.ok) {
         setIsParsing(false);
         setFormError(parsed.error || "Не удалось прочитать скрипт");
@@ -2216,11 +2245,12 @@ export default function App() {
                 {" "}
                 <span className="prompt-path">{promptSuffix}&gt;</span>
                 {" "}
-                {command ? <code>{command}</code> : null}
+                {displayCommand ? <code>{displayCommand}</code> : null}
                 <span className="cursor" />
               </div>
             </div>
 
+            {showManualInput && (
             <form
               ref={manualFormRef}
               className="terminal-manual-bar"
@@ -2256,6 +2286,7 @@ export default function App() {
                 disabled={isRunning}
               />
             </form>
+            )}
 
             {(configNotice || parseNotice || commandState.error) && (
               <div className="workbench-notice" role="status">{[configNotice, parseNotice, commandState.error].filter(Boolean).join("\n")}</div>
@@ -2515,6 +2546,7 @@ export default function App() {
         <div className="modal-backdrop" onMouseDown={() => setSettingsOpen(false)}>
           <section
             className="settings-modal"
+            inert={scriptFormOpen}
             role="dialog"
             aria-modal="true"
             aria-labelledby="settings-title"
@@ -2568,22 +2600,19 @@ export default function App() {
                 </button>
               </nav>
 
-              <div className="settings-content">
+              <div className={`settings-content ${settingsSection === "scripts" ? "settings-scripts-content" : ""}`}>
                 {settingsSection === "scripts" ? (
                   <>
                     <div className="settings-title-row">
                       <div>
                         <h3>Подключённые сценарии</h3>
-                        <p>
-                          Добавляйте, скрывайте, редактируйте и удаляйте скрипты. Группировать и
-                          переставлять скрипты можно перетаскиванием в левой панели.
-                        </p>
                       </div>
                       <span className="settings-count">{appScripts.length}</span>
                     </div>
 
                     {unblockNotice && <div className="unblock-notice">{unblockNotice}</div>}
 
+                    <div className="connected-scripts-scroll">
                     <div className="connected-scripts">
                       {appScripts.map((script) => {
                         const locked = isProtectedHello(script);
@@ -2612,8 +2641,9 @@ export default function App() {
                             </div>
                             <div className="script-row-actions">
                               {blockedPaths[script.sourcePath] && (
-                                <button title="Разблокировать скрипт (Unblock-File)" aria-label="Разблокировать скрипт" onClick={() => void handleUnblockScript(script)}>
-                                  <Icon name="unlock" size={14} />
+                                <button className="script-unlock-action" title="Разблокировать скрипт (Unblock-File)" aria-label="Разблокировать скрипт" onClick={() => void handleUnblockScript(script)}>
+                                  <span className="lock-idle"><Icon name="lock" size={14} /></span>
+                                  <span className="lock-hover"><Icon name="unlock" size={14} /></span>
                                 </button>
                               )}
                               <button
@@ -2653,150 +2683,11 @@ export default function App() {
                       })}
                     </div>
 
-                    <div
-                      className={`add-script-card ${isDraggingScriptFile ? "drag-over" : ""}`}
-                      onDragOver={(e) => {
-                        e.preventDefault();
-                        setIsDraggingScriptFile(true);
-                      }}
-                      onDragLeave={(e) => {
-                        e.preventDefault();
-                        setIsDraggingScriptFile(false);
-                      }}
-                      onDrop={handleScriptFileDrop}
-                    >
-                      <div className="add-script-heading">
-                        <Icon name="file" size={17} />
-                        <div>
-                          <strong>
-                            {editingScriptId ? "Редактировать сценарий" : "Добавить сценарий"}
-                          </strong>
-                          <small>
-                            Укажите путь вручную, через «Обзор» или перетащите .ps1 сюда
-                          </small>
-                        </div>
-                      </div>
-
-                      <div className={editingScriptId ? "form-grid-2" : "form-grid-1"}>
-                        <div>
-                          <label htmlFor="scriptTitle">Название</label>
-                          <div className="settings-path-input">
-                            <input
-                              id="scriptTitle"
-                              value={formTitle}
-                              onChange={(event) => setFormTitle(event.target.value)}
-                              placeholder="Привет, Мир!"
-                            />
-                          </div>
-                        </div>
-                        {editingScriptId && (
-                          <div>
-                            <label htmlFor="scriptGroup">Группа</label>
-                            <div className="settings-select-wrap">
-                              <select
-                                id="scriptGroup"
-                                value={formGroupId}
-                                onChange={(event) => setFormGroupId(event.target.value)}
-                              >
-                                <option value="">Без группы</option>
-                                {existingGroups.map((g, idx) => (
-                                  <option key={g.groupId} value={g.groupId}>
-                                    {g.name || `Без названия #${idx + 1}`}
-                                  </option>
-                                ))}
-                              </select>
-                            </div>
-                          </div>
-                        )}
-                      </div>
-
-                      <div className="icon-picker-section field-top-gap">
-                        <label>Иконка</label>
-                        <div className="icon-picker-grid" role="radiogroup" aria-label="Выбор иконки">
-                          {SCRIPT_ICON_OPTIONS.map((opt) => (
-                            <button
-                              key={opt.id}
-                              type="button"
-                              role="radio"
-                              aria-checked={formIcon === opt.id}
-                              title={opt.label}
-                              className={`icon-picker-btn ${formIcon === opt.id ? "active" : ""}`}
-                              onClick={() => setFormIcon(opt.id)}
-                            >
-                              <Icon name={opt.id} size={16} />
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-
-                      <label htmlFor="scriptPath" className="field-top-gap">
-                        Абсолютный путь к .ps1 файлу
-                      </label>
-                      <div className="settings-path-row">
-                        <div className={`settings-path-input ${formError ? "invalid" : ""}`}>
-                          <input
-                            id="scriptPath"
-                            value={formPath}
-                            onChange={(event) => {
-                              setFormPath(event.target.value);
-                              setFormError("");
-                            }}
-                            onKeyDown={(event) => {
-                              if (event.key === "Enter") void handleSaveScript();
-                            }}
-                            placeholder={phantomHelloPath}
-                          />
-                        </div>
-                        <button
-                          type="button"
-                          className="settings-browse-btn"
-                          onClick={() => void handlePickScriptFile()}
-                        >
-                          Обзор
-                        </button>
-                      </div>
-
-                      <label htmlFor="scriptDesc" className="field-top-gap">
-                        Описание
-                      </label>
-                      <div className="settings-path-input">
-                        <input
-                          id="scriptDesc"
-                          value={formDescription}
-                          onChange={(event) => setFormDescription(event.target.value)}
-                          placeholder='Выводит на экран "Hello, World!"'
-                        />
-                      </div>
-
-                      <label className="inline-checkbox field-top-gap">
-                        <input
-                          type="checkbox"
-                          checked={formHidden}
-                          onChange={(event) => setFormHidden(event.target.checked)}
-                        />
-                        <span>Скрыть сценарий из боковой панели</span>
-                      </label>
-
-                      {formError && <span className="path-error">{formError}</span>}
-
-                      <div className="form-actions">
-                        <button
-                          className="add-script-button"
-                          onClick={() => void handleSaveScript()}
-                          disabled={isParsing}
-                        >
-                          {isParsing
-                            ? "Чтение флагов..."
-                            : editingScriptId
-                              ? "Сохранить изменения"
-                              : "+ Добавить в программу"}
-                        </button>
-                        {editingScriptId && (
-                          <button className="cancel-edit-button" onClick={resetScriptForm}>
-                            Отмена
-                          </button>
-                        )}
-                      </div>
+                    </div>
+                    <div className="settings-scripts-footer">
+                      <button id="add-script-trigger" className="add-script-button" type="button" onClick={() => { resetScriptForm(); setScriptFormOpen(true); }}>
+                        Добавить
+                      </button>
                     </div>
                   </>
                 ) : settingsSection === "terminal" ? (
@@ -2815,6 +2706,7 @@ export default function App() {
                       <button
                         type="button"
                         className={`prompt-option-card ${promptMode === "name" ? "active" : ""}`}
+                        aria-pressed={promptMode === "name"}
                         onClick={() => setPromptMode("name")}
                       >
                         <span className="radio-dot" />
@@ -2831,6 +2723,7 @@ export default function App() {
                       <button
                         type="button"
                         className={`prompt-option-card ${promptMode === "path" ? "active" : ""}`}
+                        aria-pressed={promptMode === "path"}
                         onClick={() => setPromptMode("path")}
                       >
                         <span className="radio-dot" />
@@ -2841,6 +2734,44 @@ export default function App() {
                         </div>
                       </button>
                     </div>
+
+                    <section className="terminal-input-section" aria-labelledby="terminal-input-title">
+                      <div className="settings-title-row">
+                        <div>
+                          <h3 id="terminal-input-title">Строка ввода команд</h3>
+                          <p>Выберите, будет ли отображаться строка ручного ввода команд в нижней части терминала.</p>
+                        </div>
+                      </div>
+
+                      <div className="prompt-options" role="group" aria-labelledby="terminal-input-title">
+                        <button
+                          type="button"
+                          className={"prompt-option-card" + (!showManualInput ? " active" : "")}
+                          aria-pressed={!showManualInput}
+                          onClick={() => setShowManualInput(false)}
+                        >
+                          <span className="radio-dot" aria-hidden="true" />
+                          <div>
+                            <strong>Скрыть строку ввода</strong>
+                            <small>Оставляет только вывод терминала и кнопки запуска сценариев.</small>
+                          </div>
+                        </button>
+
+                        <button
+                          type="button"
+                          className={"prompt-option-card" + (showManualInput ? " active" : "")}
+                          aria-pressed={showManualInput}
+                          onClick={() => setShowManualInput(true)}
+                        >
+                          <span className="radio-dot" aria-hidden="true" />
+                          <div>
+                            <strong>Показывать строку ввода</strong>
+                            <small>Позволяет вводить команды PowerShell вручную.</small>
+                            <code>PS&gt; Ввести команды PowerShell...</code>
+                          </div>
+                        </button>
+                      </div>
+                    </section>
                   </>
                 ) : (
                   <>
@@ -2883,6 +2814,170 @@ export default function App() {
                   </>
                 )}
               </div>
+            </div>
+          </section>
+        </div>
+      )}
+      {settingsOpen && scriptFormOpen && (
+        <div className="modal-backdrop script-editor-backdrop" onMouseDown={() => { if (!isParsing) resetScriptForm(); }}>
+          <section className="script-editor-modal" id="script-editor-dialog" role="dialog" aria-modal="true" aria-labelledby="script-editor-title" tabIndex={-1}
+            onMouseDown={(event) => event.stopPropagation()}
+            onKeyDown={(event) => {
+              if (event.key === "Escape" && !isParsing) { event.stopPropagation(); resetScriptForm(); }
+              if (event.key !== "Tab") return;
+              const controls = Array.from(event.currentTarget.querySelectorAll<HTMLElement>("button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex='0']"));
+              const first = controls[0], last = controls[controls.length - 1];
+              if (event.shiftKey && (document.activeElement === first || document.activeElement === event.currentTarget)) { event.preventDefault(); last?.focus(); }
+              else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
+            }}>
+            <header className="settings-header">
+              <h2 id="script-editor-title">{editingScriptId ? "Редактировать сценарий" : "Добавить сценарий"}</h2>
+              <button className="modal-close" aria-label="Закрыть окно сценария" disabled={isParsing} onClick={resetScriptForm}><Icon name="clear" size={18} /></button>
+            </header>
+            <div className="script-editor-content">
+            <div
+              className={`add-script-card ${isDraggingScriptFile ? "drag-over" : ""}`}
+              onDragOver={(e) => {
+                e.preventDefault();
+                setIsDraggingScriptFile(true);
+              }}
+              onDragLeave={(e) => {
+                e.preventDefault();
+                setIsDraggingScriptFile(false);
+              }}
+              onDrop={handleScriptFileDrop}
+            >
+              <div className="add-script-heading">
+                <Icon name="file" size={17} />
+                <div>
+                  <strong>
+                    Файл сценария
+                  </strong>
+                  <small>
+                    Укажите путь вручную, через «Обзор» или перетащите .ps1 сюда
+                  </small>
+                </div>
+              </div>
+
+              <div className={editingScriptId ? "form-grid-2" : "form-grid-1"}>
+                <div>
+                  <label htmlFor="scriptTitle">Название</label>
+                  <div className="settings-path-input">
+                    <input
+                      id="scriptTitle"
+                      value={formTitle}
+                      onChange={(event) => setFormTitle(event.target.value)}
+                      placeholder="Привет, Мир!"
+                    />
+                  </div>
+                </div>
+                {editingScriptId && (
+                  <div>
+                    <label htmlFor="scriptGroup">Группа</label>
+                    <div className="settings-select-wrap">
+                      <select
+                        id="scriptGroup"
+                        value={formGroupId}
+                        onChange={(event) => setFormGroupId(event.target.value)}
+                      >
+                        <option value="">Без группы</option>
+                        {existingGroups.map((g, idx) => (
+                          <option key={g.groupId} value={g.groupId}>
+                            {g.name || `Без названия #${idx + 1}`}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="icon-picker-section field-top-gap">
+                <label>Иконка</label>
+                <div className="icon-picker-grid" role="radiogroup" aria-label="Выбор иконки">
+                  {SCRIPT_ICON_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={formIcon === opt.id}
+                      title={opt.label}
+                      className={`icon-picker-btn ${formIcon === opt.id ? "active" : ""}`}
+                      onClick={() => setFormIcon(opt.id)}
+                    >
+                      <Icon name={opt.id} size={16} />
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <label htmlFor="scriptPath" className="field-top-gap">
+                Абсолютный путь к .ps1 файлу
+              </label>
+              <div className="settings-path-row">
+                <div className={`settings-path-input ${formError ? "invalid" : ""}`}>
+                  <input
+                    id="scriptPath"
+                    value={formPath}
+                    onChange={(event) => {
+                      setFormPath(event.target.value);
+                      setFormError("");
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") void handleSaveScript();
+                    }}
+                    placeholder={phantomHelloPath}
+                  />
+                </div>
+                <button
+                  type="button"
+                  className="settings-browse-btn"
+                  onClick={() => void handlePickScriptFile()}
+                >
+                  Обзор
+                </button>
+              </div>
+
+              <label htmlFor="scriptDesc" className="field-top-gap">
+                Описание
+              </label>
+              <div className="settings-path-input">
+                <input
+                  id="scriptDesc"
+                  value={formDescription}
+                  onChange={(event) => setFormDescription(event.target.value)}
+                  placeholder='Выводит на экран "Hello, World!"'
+                />
+              </div>
+
+              <label className="inline-checkbox field-top-gap">
+                <input
+                  type="checkbox"
+                  checked={formHidden}
+                  onChange={(event) => setFormHidden(event.target.checked)}
+                />
+                <span>Скрыть сценарий из боковой панели</span>
+              </label>
+
+              {formError && <span className="path-error">{formError}</span>}
+
+              <div className="form-actions">
+                <button
+                  className="add-script-button"
+                  onClick={() => void handleSaveScript()}
+                  disabled={isParsing}
+                >
+                  {isParsing
+                    ? "Чтение флагов..."
+                    : editingScriptId
+                      ? "Сохранить изменения"
+                      : "+ Добавить в программу"}
+                </button>
+                <button className="cancel-edit-button" onClick={resetScriptForm} disabled={isParsing}>
+                  Отмена
+                </button>
+              </div>
+            </div>
             </div>
           </section>
         </div>

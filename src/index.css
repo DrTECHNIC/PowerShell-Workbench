@@ -1565,13 +1565,15 @@
 }
 
 .radio-dot {
+  box-sizing: border-box;
   width: 16px;
   height: 16px;
   margin-top: 2px;
   flex: none;
+  display: grid;
+  place-items: center;
   border-radius: 50%;
   border: 2px solid var(--color-muted);
-  position: relative;
 }
 
 .prompt-option-card.active .radio-dot {
@@ -1580,8 +1582,8 @@
 
 .prompt-option-card.active .radio-dot::after {
   content: "";
-  position: absolute;
-  inset: 3px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   background: var(--color-accent);
 }
@@ -1744,3 +1746,56 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+
+
+.script-unlock-action .lock-hover { display: none; }
+.script-unlock-action .lock-idle { display: inline-flex; }
+.script-unlock-action:hover .lock-idle,
+.script-unlock-action:focus-visible .lock-idle { display: none; }
+.script-unlock-action:hover .lock-hover,
+.script-unlock-action:focus-visible .lock-hover { display: inline-flex; }
+
+.terminal-input-section {
+  margin-top: 26px;
+  padding-top: 22px;
+  border-top: 1px solid var(--color-border);
+}
+.settings-scripts-content {
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  scrollbar-gutter: auto;
+}
+.settings-scripts-content > .settings-title-row,
+.settings-scripts-content > .unblock-notice { flex: none; }
+.connected-scripts-scroll {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+}
+.settings-scripts-footer {
+  flex: none;
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 16px;
+}
+.script-editor-backdrop { z-index: 60; }
+.script-editor-modal {
+  width: min(660px, calc(100vw - 60px));
+  max-height: calc(100vh - 60px);
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--color-border);
+  border-radius: 11px;
+  background: var(--color-surface);
+  box-shadow: 0 30px 90px rgba(0, 0, 0, 0.55);
+  outline: none;
+}
+.script-editor-modal > .settings-header { flex: none; }
+.script-editor-content { min-height: 0; overflow-y: auto; padding: 18px 24px 24px; }
+.script-editor-content .add-script-card { margin-top: 0; }

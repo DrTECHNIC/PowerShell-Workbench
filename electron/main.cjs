@@ -129,7 +129,7 @@ async function checkRunScript(filePath) {
   if (filePath === undefined) return null; // Ручная команда терминала.
   const status = await getScriptStatus(filePath);
   if (!status.ok) return status.error;
-  if (status.blocked) return "Скрипт заблокирован Windows. Откройте настройки, раздел «Сценарии», и нажмите на иконку раскрытого замка слева от глазика. Разблокируйте файл только если доверяете его источнику.";
+  if (status.blocked) return "Скрипт заблокирован Windows. Откройте настройки, раздел «Сценарии», и нажмите на иконку замка слева от глазика. Разблокируйте файл только если доверяете его источнику.";
   const parsed = await parseScriptFile(filePath, shellInfo.shellExe);
   return parsed.ok ? null : parsed.error || "Не удалось проверить скрипт.";
 }
@@ -367,6 +367,7 @@ function isConfigValid(config) {
   if (!record(config)) return false;
   if (!optional(config.schemaVersion, v => Number.isInteger(v) && v >= 1 && v <= 4)) return false;
   if (!optional(config.promptMode, v => ["name", "path"].includes(v))) return false;
+  if (!optional(config.showManualInput, boolean)) return false;
   if (!optional(config.colors, v => record(v) && Object.values(v).every(c => string(c) && /^#[0-9a-f]{6}$/i.test(c)))) return false;
   if (!optional(config.collapsedGroups, v => record(v) && Object.values(v).every(boolean))) return false;
   if (!optional(config.scripts, Array.isArray)) return false;

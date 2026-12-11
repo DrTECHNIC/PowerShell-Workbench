@@ -82,6 +82,7 @@ export type StoredConfig = {
   scripts?: ScriptItem[];
   colors?: ThemeColors;
   promptMode?: PromptMode;
+  showManualInput?: boolean;
   collapsedGroups?: Record<string, boolean>;
 };
 
