@@ -250,3 +250,30 @@ test('Путь из буфера обмена передаётся в PowerShell
   const result = build(source, { test: { OldPath: normalize('"' + file + '"') } }, '');
   assert.equal(result.text, "& 'C:\\work\\a''b.ps1' -OldPath 'C:\\Мои файлы\\O''Neil $HOME.txt'");
 });
+
+test('Выбор иконки: 40 разных изображений по пять в ряд', () => {
+  const declarations = ['SCRIPT_ICON_COLUMNS', 'SCRIPT_ICON_OPTIONS', 'ICON_PATHS'].map(name => {
+    const node = findNode(app, n => ts.isVariableDeclaration(n) && n.name.getText(app) === name);
+    return 'const ' + node.getText(app) + ';';
+  });
+  const js = ts.transpileModule([
+    ...declarations, functionSource('getScriptIconName'), functionSource('Icon'),
+    '({ columns: SCRIPT_ICON_COLUMNS, options: SCRIPT_ICON_OPTIONS, getScriptIconName, Icon });',
+  ].join('\n'), {
+    fileName: 'icons.tsx',
+    compilerOptions: { target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React },
+  }).outputText;
+  const { columns, options, getScriptIconName, Icon } = vm.runInNewContext(js, { React: require('react') });
+  const { renderToStaticMarkup } = require('react-dom/server');
+  assert.equal(columns, 5);
+  assert.equal(options.length, 40);
+  assert.ok(options.some(opt => opt.label.includes('Abc')));
+  assert.ok(options.some(opt => opt.label.includes('123')));
+  const images = options.map(({ id }) => {
+    assert.equal(getScriptIconName({ icon: id, file: 'example.ps1' }), id);
+    const svg = renderToStaticMarkup(Icon({ name: id }));
+    assert.match(svg, /<(path|circle|rect|ellipse) /, id);
+    return svg;
+  });
+  assert.equal(new Set(images).size, options.length);
+});
