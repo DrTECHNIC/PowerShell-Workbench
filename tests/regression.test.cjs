@@ -277,3 +277,58 @@ test('Выбор иконки: 40 разных изображений по пя�
   });
   assert.equal(new Set(images).size, options.length);
 });
+
+test('У каждого уведомления свой таймер на 10 секунд, при закрытии таймер снимается', () => {
+  const duration = findNode(app, n => ts.isVariableDeclaration(n) && n.name.getText(app) === 'NOTICE_DURATION_MS');
+  const js = ts.transpileModule('const ' + duration.getText(app) + ';\n' + functionSource('WorkbenchNotice'), {
+    fileName: 'notice.tsx',
+    compilerOptions: { target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React },
+  }).outputText;
+  const timers = new Map();
+  const cleanups = [];
+  const dismissed = [];
+  const render = vm.runInNewContext(js + '\nWorkbenchNotice;', {
+    React: require('react'),
+    Icon: () => null,
+    colorLabels: { success: 'Успех', warning: 'Предупреждение', danger: 'Ошибка' },
+    useEffect: effect => cleanups.push(effect()),
+    window: {
+      setTimeout(fn, ms) { timers.set(fn, ms); return fn; },
+      clearTimeout(fn) { timers.delete(fn); },
+    },
+  });
+  for (const [id, kind] of ['success', 'warning', 'danger'].entries()) {
+    render({ notice: { id, kind, message: 'Тест' }, dismiss: key => dismissed.push(key) });
+  }
+  assert.deepEqual([...timers.values()], [10000, 10000, 10000]);
+  cleanups[1]();
+  for (const callback of timers.keys()) callback();
+  assert.deepEqual(dismissed, [0, 2]);
+  cleanups[0]();
+  cleanups[2]();
+  assert.equal(timers.size, 0);
+});
+
+test('При редактировании сценария сохраняются группа и видимость', async () => {
+  const js = ts.transpileModule(functionSource('handleSaveScript'), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  let scripts = [{ id: 'existing', groupId: 'group-1', group: 'Файлы', hidden: true, flags: [] }];
+  const context = {
+    api: null, isParsing: false, editingScriptId: 'existing',
+    formPath: 'C:\\Tools\\CompareFiles.ps1', formTitle: 'Сравнение', formDescription: '', formIcon: 'compare',
+    setIsParsing() {}, setValues() {}, resetScriptForm() {},
+    setAppScripts(update) { scripts = update(scripts); },
+  };
+  const save = vm.runInNewContext(js + '\nhandleSaveScript;', context);
+  await save();
+  assert.equal(scripts[0].title, 'Сравнение');
+  assert.equal(scripts[0].groupId, 'group-1');
+  assert.equal(scripts[0].group, 'Файлы');
+  assert.equal(scripts[0].hidden, true);
+  context.editingScriptId = null;
+  await save();
+  assert.equal(scripts[1].groupId, undefined);
+  assert.equal(scripts[1].group, '');
+  assert.equal(scripts[1].hidden, false);
+});

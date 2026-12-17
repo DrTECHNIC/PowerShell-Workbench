@@ -832,6 +832,35 @@ function Icon({ name, size = 18 }: { name: string; size?: number }) {
   );
 }
 
+const NOTICE_DURATION_MS = 10_000;
+
+type Notice = {
+  id: number;
+  kind: "success" | "warning" | "danger";
+  message: string;
+  source?: "form" | "validation";
+};
+
+function WorkbenchNotice({ notice, dismiss }: { notice: Notice; dismiss: (id: number) => void }) {
+  const { id, kind, message } = notice;
+  useEffect(() => {
+    const timer = window.setTimeout(() => dismiss(id), NOTICE_DURATION_MS);
+    return () => window.clearTimeout(timer);
+  }, [id, dismiss]);
+
+  return (
+    <div className={`workbench-notice ${kind}`} role={kind === "danger" ? "alert" : "status"}>
+      <div className="notice-content">
+        <strong>{colorLabels[kind]}</strong>
+        <div>{message}</div>
+      </div>
+      <button type="button" aria-label="Закрыть уведомление" onClick={() => dismiss(id)}>
+        <Icon name="clear" size={16} />
+      </button>
+    </div>
+  );
+}
+
 export default function App() {
   const api = window.psWorkbench;
   const isElectron = Boolean(api);
@@ -887,15 +916,33 @@ export default function App() {
   const [formTitle, setFormTitle] = useState("");
   const [formPath, setFormPath] = useState("");
   const [formIcon, setFormIcon] = useState<string>("file");
-  const [formGroupId, setFormGroupId] = useState("");
   const [formDescription, setFormDescription] = useState("");
-  const [formHidden, setFormHidden] = useState(false);
-  const [formError, setFormError] = useState("");
   const [isParsing, setIsParsing] = useState(false);
-  const [unblockNotice, setUnblockNotice] = useState("");
   const [blockedPaths, setBlockedPaths] = useState<Record<string, boolean>>({});
-  const [configNotice, setConfigNotice] = useState("");
-  const [parseNotice, setParseNotice] = useState("");
+  const [parseError, setParseError] = useState("");
+
+  const [notices, setNotices] = useState<Notice[]>([]);
+  const nextNoticeId = useRef(1);
+  const dismissNotice = useCallback((id: number) => {
+    setNotices(current => current.filter(notice => notice.id !== id));
+  }, []);
+
+  const notify = useCallback((kind: Notice["kind"], message: string, source?: Notice["source"]) => {
+    const id = nextNoticeId.current++;
+    setNotices(current => {
+      const remaining = current.filter(notice => {
+        if (source) return notice.source !== source;
+        return notice.source !== undefined || notice.kind !== kind || notice.message !== message;
+      });
+      if (!message) return remaining.length === current.length ? current : remaining;
+      return [{ id, kind, message, source }, ...remaining];
+    });
+  }, []);
+
+  const formError = notices.some(notice => notice.source === "form");
+  function setFormError(message: string) {
+    notify("danger", message, "form");
+  }
 
   const nextEntryId = useRef(1);
   const runRequestRef = useRef(0);
@@ -919,21 +966,6 @@ export default function App() {
     () => appScripts.filter((script) => !script.hidden),
     [appScripts],
   );
-
-  // Existing valid groups (2+ visible scripts) for dropdown in Settings
-  const existingGroups = useMemo(() => {
-    const map = new Map<string, { groupId: string; name: string; count: number }>();
-    for (const s of visibleScripts) {
-      if (!s.groupId) continue;
-      const prev = map.get(s.groupId);
-      if (prev) {
-        prev.count += 1;
-      } else {
-        map.set(s.groupId, { groupId: s.groupId, name: s.group ?? "", count: 1 });
-      }
-    }
-    return Array.from(map.values()).filter((g) => g.count >= 2);
-  }, [visibleScripts]);
 
   // Ordered sidebar blocks preserving script & group ordering
   const sidebarBlocks = useMemo<SidebarBlock[]>(() => {
@@ -1023,7 +1055,7 @@ export default function App() {
         try {
           const loaded = await api.loadConfig();
           const saved = loaded.config;
-          if (!cancelled && loaded.warning) setConfigNotice(loaded.warning);
+          if (!cancelled && loaded.warning) notify("warning", loaded.warning);
           const bundled = await api.getBundledScripts();
 
           if (!cancelled) {
@@ -1108,7 +1140,7 @@ export default function App() {
             }
           }
         } catch (err) {
-          if (!cancelled) setConfigNotice("Не удалось загрузить конфигурацию: " + String(err));
+          if (!cancelled) notify("danger", "Не удалось загрузить конфигурацию: " + String(err));
           return;
         }
       }
@@ -1118,7 +1150,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [api]);
+  }, [api, notify]);
 
   // Persist config (intentionally does NOT persist activeId so startup is always clean)
   useEffect(() => {
@@ -1130,8 +1162,10 @@ export default function App() {
       promptMode,
       showManualInput,
       collapsedGroups,
-    }).then((res) => { if (!res.ok) setConfigNotice(prev => prev || res.error || "Не удалось сохранить настройки."); }).catch((err) => setConfigNotice(String(err)));
-  }, [api, appScripts, colors, promptMode, showManualInput, collapsedGroups, configLoaded]);
+    }).then((res) => {
+      if (!res.ok) notify("danger", res.error || "Не удалось сохранить настройки.");
+    }).catch((err) => notify("danger", String(err)));
+  }, [api, appScripts, colors, promptMode, showManualInput, collapsedGroups, configLoaded, notify]);
 
   // Subscribe to embedded PowerShell events
   useEffect(() => {
@@ -1156,21 +1190,20 @@ export default function App() {
         return;
       }
       if (event.type === "error") {
-        setEntries((prev) => [
-          ...prev,
-          { id: nextEntryId.current++, kind: "stderr", text: event.message },
-        ]);
+        notify("danger", event.message);
         setIsRunning(false);
         return;
       }
       if (event.type === "done") {
         setShellInfo((prev) => ({ ...prev, cwd: event.cwd || prev.cwd }));
-        if (event.exitCode !== 0 && event.exitCode !== 130) setEntries((prev) => [...prev, { id: nextEntryId.current++, kind: "system", text: `Команда завершилась с кодом ${event.exitCode}.` }]);
+        if (event.exitCode !== 0 && event.exitCode !== 130) {
+          notify("danger", `Команда завершилась с кодом ${event.exitCode}.`);
+        }
         setIsRunning(false);
       }
     });
     return unsubscribe;
-  }, [api]);
+  }, [api, notify]);
 
   // Auto-scroll terminal to bottom
   useEffect(() => {
@@ -1182,12 +1215,12 @@ export default function App() {
 
   // Auto-refresh flags when switching to a script with a real file path
   useEffect(() => {
-    setParseNotice("");
+    setParseError("");
     if (!api || !active || !active.sourcePath) return;
     let cancelled = false;
     void api.parseScript(active.sourcePath).then((res) => {
       if (cancelled) return;
-      if (!res.ok) { setParseNotice(res.error || "Не удалось прочитать параметры."); return; }
+      if (!res.ok) { setParseError(res.error || "Не удалось прочитать параметры."); return; }
       setAppScripts((prev) =>
         prev.map((item) => {
           if (item.id !== active.id) return item;
@@ -1210,7 +1243,7 @@ export default function App() {
         }
         return { ...prev, [active.id]: merged };
       });
-    }).catch((err) => { if (!cancelled) setParseNotice(String(err)); });
+    }).catch((err) => { if (!cancelled) setParseError(String(err)); });
     return () => {
       cancelled = true;
     };
@@ -1244,6 +1277,11 @@ export default function App() {
     }
     return { text: parts.join(" "), error: "" };
   }, [active, values, activeParameterSet]);
+  // Скрытие уведомления не отменяет проверку перед запуском.
+  useEffect(() => {
+    notify(parseError ? "danger" : "warning", parseError || commandState.error, "validation");
+  }, [active?.id, parseError, commandState.error, notify]);
+
   const command = commandState.text;
   const displayCommand = command.replace(/^& /, "");
 
@@ -1612,10 +1650,10 @@ export default function App() {
     try {
       const res = await api.runCommand(trimmed, scriptPath);
       if (request !== runRequestRef.current || res.ok) return;
-      setEntries((prev) => [...prev, { id: nextEntryId.current++, kind: "system", text: res.error || "Не удалось выполнить команду" }]);
+      notify("danger", res.error || "Не удалось выполнить команду.");
     } catch (err) {
       if (request !== runRequestRef.current) return;
-      setEntries((prev) => [...prev, { id: nextEntryId.current++, kind: "stderr", text: String(err) }]);
+      notify("danger", String(err));
     }
     setIsRunning(false);
   }
@@ -1737,23 +1775,23 @@ export default function App() {
       ++runRequestRef.current;
       try { await api.stopCommand(); }
       catch (err) {
-        setEntries(prev => [...prev, { id: nextEntryId.current++, kind: "stderr", text: String(err) }]);
+        notify("danger", String(err));
         setIsRunning(false);
       }
       return;
     }
-    if (!active || !command || parseNotice) return;
-    if (api && !active.sourcePath) { setParseNotice("Файл скрипта не найден."); return; }
+    if (!active || !command || parseError) return;
+    if (api && !active.sourcePath) { setParseError("Файл скрипта не найден."); return; }
     await executeInTerminal(command, active.sourcePath || undefined, displayCommand);
   }
 
   async function handleOpenPowerShell() {
-    if (!api || !active?.sourcePath || !command || parseNotice) return;
+    if (!api || !active?.sourcePath || !command || parseError) return;
     try {
       const result = await api.openPowerShell(command, active.sourcePath);
-      if (!result.ok) setEntries(prev => [...prev, { id: nextEntryId.current++, kind: "system", text: result.error || "Не удалось открыть PowerShell." }]);
+      if (!result.ok) notify("danger", result.error || "Не удалось открыть PowerShell.");
     } catch (err) {
-      setEntries(prev => [...prev, { id: nextEntryId.current++, kind: "stderr", text: String(err) }]);
+      notify("danger", String(err));
     }
   }
 
@@ -1840,9 +1878,7 @@ export default function App() {
     setFormTitle("");
     setFormPath("");
     setFormIcon("file");
-    setFormGroupId("");
     setFormDescription("");
-    setFormHidden(false);
     setFormError("");
   }
 
@@ -1870,9 +1906,7 @@ export default function App() {
     setFormTitle(script.title);
     setFormPath(script.sourcePath);
     setFormIcon(getScriptIconName(script));
-    setFormGroupId(script.groupId ?? "");
     setFormDescription(script.description);
-    setFormHidden(Boolean(script.hidden));
     setFormError("");
   }
 
@@ -1953,31 +1987,22 @@ export default function App() {
     const resolvedKind: "rename" | "inspect" = inferredKind ?? "rename";
 
     if (editingScriptId) {
-      const selectedGroup = existingGroups.find((g) => g.groupId === formGroupId);
-      const resolvedGroupId = selectedGroup ? selectedGroup.groupId : undefined;
-      const resolvedGroupName = selectedGroup ? selectedGroup.name : "";
-
       setAppScripts((current) =>
-        normalizeGroups(
-          current.map((item) =>
-            item.id === editingScriptId
-              ? {
-                  ...item,
-                  file: fileName,
-                  title: finalTitle,
-                  shortTitle: finalTitle,
-                  description: formDescription.trim() || parsedDesc || cleanPath,
-                  kind: api ? resolvedKind : item.kind,
-                  icon: formIcon,
-                  groupId: resolvedGroupId,
-                  group: resolvedGroupName,
-                  hidden: formHidden,
-                  sourcePath: cleanPath,
-                  defaultParameterSet: parsedDefaultSet,
-                  flags: api ? parsedFlags : item.flags,
-                }
-              : item,
-          ),
+        current.map((item) =>
+          item.id === editingScriptId
+            ? {
+                ...item,
+                file: fileName,
+                title: finalTitle,
+                shortTitle: finalTitle,
+                description: formDescription.trim() || parsedDesc || cleanPath,
+                kind: api ? resolvedKind : item.kind,
+                icon: formIcon,
+                sourcePath: cleanPath,
+                defaultParameterSet: parsedDefaultSet,
+                flags: api ? parsedFlags : item.flags,
+              }
+            : item,
         ),
       );
       if (api) {
@@ -1998,12 +2023,12 @@ export default function App() {
         icon: formIcon,
         groupId: undefined,
         group: "",
-        hidden: formHidden,
+        hidden: false,
         sourcePath: cleanPath,
         defaultParameterSet: parsedDefaultSet,
         flags: parsedFlags,
       };
-      setAppScripts((current) => normalizeGroups([...current, newScript]));
+      setAppScripts((current) => [...current, newScript]);
       setValues((current) => ({
         ...current,
         [id]: buildInitialValuesForFlags(parsedFlags),
@@ -2023,9 +2048,18 @@ export default function App() {
 
   async function handleReparseScript(script: ScriptItem) {
     if (!api || !script.sourcePath) return;
-    const parsed = await api.parseScript(script.sourcePath);
-    if (!parsed.ok) { setUnblockNotice(parsed.error || "Не удалось прочитать параметры."); return; }
-    if (script.id === activeId) setParseNotice("");
+    let parsed: Awaited<ReturnType<typeof api.parseScript>>;
+    try {
+      parsed = await api.parseScript(script.sourcePath);
+    } catch (err) {
+      notify("danger", String(err));
+      return;
+    }
+    if (!parsed.ok) {
+      notify("danger", parsed.error || "Не удалось прочитать параметры.");
+      return;
+    }
+    if (script.id === activeId) setParseError("");
     setAppScripts((current) =>
       current.map((item) =>
         item.id === script.id
@@ -2048,9 +2082,13 @@ export default function App() {
     if (!api || !script.sourcePath) return;
     try {
       const result = await api.unblockScript(script.sourcePath);
-      setUnblockNotice(result.ok && !result.blocked ? "Скрипт разблокирован: " + script.title : result.error || "Не удалось разблокировать скрипт.");
+      if (result.ok && !result.blocked) {
+        notify("success", "Скрипт разблокирован: " + script.title);
+      } else {
+        notify("danger", result.error || "Не удалось разблокировать скрипт.");
+      }
       if (result.ok) setBlockedPaths(prev => ({ ...prev, [script.sourcePath]: result.blocked }));
-    } catch (err) { setUnblockNotice(String(err)); }
+    } catch (err) { notify("danger", String(err)); }
   }
 
   const themeStyle = {
@@ -2447,19 +2485,16 @@ export default function App() {
             </form>
             )}
 
-            {(configNotice || parseNotice || commandState.error) && (
-              <div className="workbench-notice" role="status">{[configNotice, parseNotice, commandState.error].filter(Boolean).join("\n")}</div>
-            )}
             <div className="terminal-status">
               <button className="utility-btn open-powershell-btn" type="button"
-                disabled={!api || !active?.sourcePath || !command || Boolean(parseNotice) || isRunning}
+                disabled={!api || !active?.sourcePath || !command || Boolean(parseError) || isRunning}
                 onClick={() => void handleOpenPowerShell()}>
                 <Icon name="terminal" size={14} /> Открыть в PowerShell
               </button>
               <button
                 className={`run-button status-run-button ${isRunning ? "running" : ""}`}
                 onClick={handleRunButton}
-                disabled={!isRunning && (!command || Boolean(parseNotice))}
+                disabled={!isRunning && (!command || Boolean(parseError))}
               >
                 <Icon name={isRunning ? "stop" : "play"} size={14} />{" "}
                 {isRunning ? "Остановить" : "Выполнить"}
@@ -2771,8 +2806,6 @@ export default function App() {
                       <span className="settings-count">{appScripts.length}</span>
                     </div>
 
-                    {unblockNotice && <div className="unblock-notice">{unblockNotice}</div>}
-
                     <div className="connected-scripts-scroll">
                     <div className="connected-scripts">
                       {appScripts.map((script) => {
@@ -3021,37 +3054,14 @@ export default function App() {
                   </div>
                 </div>
 
-                <div className={editingScriptId ? "form-grid-2" : "form-grid-1"}>
-                  <div>
-                    <label htmlFor="scriptTitle">Название</label>
-                    <div className="settings-path-input">
-                      <input
-                        id="scriptTitle"
-                        value={formTitle}
-                        onChange={(event) => setFormTitle(event.target.value)}
-                        placeholder="Привет, Мир!"
-                      />
-                    </div>
-                  </div>
-                  {editingScriptId && (
-                    <div>
-                      <label htmlFor="scriptGroup">Группа</label>
-                      <div className="settings-select-wrap">
-                        <select
-                          id="scriptGroup"
-                          value={formGroupId}
-                          onChange={(event) => setFormGroupId(event.target.value)}
-                        >
-                          <option value="">Без группы</option>
-                          {existingGroups.map((g, idx) => (
-                            <option key={g.groupId} value={g.groupId}>
-                              {g.name || `Без названия #${idx + 1}`}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                    </div>
-                  )}
+                <label htmlFor="scriptTitle">Название</label>
+                <div className="settings-path-input">
+                  <input
+                    id="scriptTitle"
+                    value={formTitle}
+                    onChange={(event) => setFormTitle(event.target.value)}
+                    placeholder="Привет, Мир!"
+                  />
                 </div>
 
                 <label htmlFor="scriptPath" className="field-top-gap">
@@ -3061,6 +3071,7 @@ export default function App() {
                   <div className={`settings-path-input ${formError ? "invalid" : ""}`}>
                     <input
                       id="scriptPath"
+                      aria-invalid={formError}
                       value={formPath}
                       onChange={(event) => {
                         setFormPath(event.target.value);
@@ -3092,17 +3103,6 @@ export default function App() {
                     placeholder='Выводит на экран "Hello, World!"'
                   />
                 </div>
-
-                <label className="inline-checkbox field-top-gap">
-                  <input
-                    type="checkbox"
-                    checked={formHidden}
-                    onChange={(event) => setFormHidden(event.target.checked)}
-                  />
-                  <span>Скрыть сценарий из боковой панели</span>
-                </label>
-
-                {formError && <span className="path-error">{formError}</span>}
               </div>
 
               <div className="icon-picker-section">
@@ -3153,6 +3153,11 @@ export default function App() {
           </section>
         </div>
       )}
+      <div className="notice-stack">
+        {notices.map(notice => (
+          <WorkbenchNotice key={notice.id} notice={notice} dismiss={dismissNotice} />
+        ))}
+      </div>
     </main>
   );
 }
