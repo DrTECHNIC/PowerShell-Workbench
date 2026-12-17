@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, clipboard } = require("electron");
+const { app, BrowserWindow, Menu, ipcMain, dialog, clipboard } = require("electron");
 const path = require("path");
 const fs = require("fs");
 const os = require("os");
@@ -462,6 +462,16 @@ function createWindow() {
   });
 
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  mainWindow.webContents.on("context-menu", (_event, { isEditable, editFlags }) => {
+    if (!isEditable) return;
+    Menu.buildFromTemplate([
+      { role: "cut", label: "Вырезать", enabled: editFlags.canCut },
+      { role: "copy", label: "Копировать", enabled: editFlags.canCopy },
+      { role: "paste", label: "Вставить", enabled: editFlags.canPaste },
+      { type: "separator" },
+      { role: "selectAll", label: "Выделить всё", enabled: editFlags.canSelectAll },
+    ]).popup({ window: mainWindow });
+  });
   mainWindow.webContents.on("will-navigate", event => event.preventDefault());
   mainWindow.webContents.on("will-attach-webview", event => event.preventDefault());
   mainWindow.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));

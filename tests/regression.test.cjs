@@ -195,3 +195,58 @@ test('Иконка окна необязательна и определяетс
     }
   }
 });
+
+const { parseWithRegexFallback } = require('../electron/psParser.cjs');
+
+test('CompareFiles: два входных файла и сохранение результата', () => {
+  const parsed = parseWithRegexFallback([
+    '# PSWorkbench:Target=File',
+    'param(',
+    '  [string]$Path,',
+    "  [Alias('OldFile')][string]$OldPath,",
+    '  [string]$OutputPath',
+    ')',
+  ].join('\n'));
+  assert.deepEqual(parsed.flags.map(f => [f.name, f.type, f.pathKind, f.isPrimaryPath]), [
+    ['-Path', 'path', 'file', true],
+    ['-OldPath', 'path', 'file', false],
+    ['-OutputPath', 'path', 'saveFile', false],
+  ]);
+});
+
+test('Дополнительные пути не меняют тип основного пути и остальных параметров', () => {
+  const parsed = parseWithRegexFallback([
+    '# PSWorkbench:Target=Directory',
+    'param(',
+    '  [string]$ReferencePath,',
+    '  [string]$Path,',
+    '  [string]$InputPath,',
+    '  [string]$LogPath,',
+    "  [Alias('FilePath')][string]$Baseline,",
+    '  [System.IO.FileInfo]$Sample,',
+    '  [IO.DirectoryInfo]$Destination,',
+    '  [string]$XPath,',
+    '  [switch]$ShowPath,',
+    "  [ValidateSet('x','y')][string]$ModePath",
+    ')',
+  ].join('\n'));
+  assert.deepEqual(parsed.flags.map(f => f.pathKind ?? f.type), [
+    'file', 'directory', 'file', 'saveFile', 'file', 'file', 'directory', 'text', 'toggle', 'select',
+  ]);
+  assert.deepEqual(parsed.flags.filter(f => f.isPrimaryPath).map(f => f.name), ['-Path']);
+});
+
+test('Путь из буфера обмена передаётся в PowerShell без лишних кавычек', () => {
+  const js = ts.transpileModule(functionSource('normalizePathText'), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const normalize = vm.runInNewContext(js + '\nnormalizePathText;');
+  const file = "C:\\Мои файлы\\O'Neil $HOME.txt";
+  assert.equal(normalize('"' + file + '"\r\n'), file);
+  assert.equal(normalize("'C:\\Мои файлы\\O''Neil $HOME.txt'"), file);
+  assert.equal(normalize('\\\\server\\share\\Old File.txt'), '\\\\server\\share\\Old File.txt');
+  assert.equal(normalize('"old.txt"\r\n"new.txt"'), '');
+  const source = script([flag('OldPath', 'path')]);
+  const result = build(source, { test: { OldPath: normalize('"' + file + '"') } }, '');
+  assert.equal(result.text, "& 'C:\\work\\a''b.ps1' -OldPath 'C:\\Мои файлы\\O''Neil $HOME.txt'");
+});

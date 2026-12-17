@@ -4,6 +4,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ClipboardEvent,
   type CSSProperties,
   type DragEvent,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -255,6 +256,14 @@ function buildInitialValuesForFlags(flags: Flag[]): Record<string, string | bool
 
 function quotePsString(val: string): string {
   return "'" + val.replace(/['\u2018-\u201b]/g, "$&$&") + "'";
+}
+
+function normalizePathText(text: string): string {
+  const path = text.trim();
+  if (/[\r\n]/.test(path)) return "";
+  if (/^"[^"]*"$/.test(path)) return path.slice(1, -1);
+  if (/^'.*'$/.test(path)) return path.slice(1, -1).replace(/''/g, "'");
+  return path;
 }
 
 function getExclusiveSwitchSet(flag: Flag, defaultSet?: string): string | null {
@@ -1644,14 +1653,25 @@ export default function App() {
     if (picked) updateValue(flag, picked);
   }
 
-  function resolveDroppedPath(event: DragEvent): string {
-    const file = event.dataTransfer.files?.[0];
+  function resolveTransferredPath(data: DataTransfer): string {
+    const file = data.files[0];
     if (file) {
       return api
         ? api.getPathForFile(file)
         : (file as File & { path?: string }).path || file.name;
     }
-    return event.dataTransfer.getData("text/plain")?.trim().replace(/^"|"$/g, "") || "";
+    return normalizePathText(data.getData("text/plain"));
+  }
+
+  function pastePath(event: ClipboardEvent<HTMLInputElement>, flag: Flag) {
+    const data = event.clipboardData;
+    const path = resolveTransferredPath(data);
+    if (!data.files.length && path === data.getData("text/plain")) return;
+    event.preventDefault();
+    if (!path) return;
+    const input = event.currentTarget;
+    input.setRangeText(path, input.selectionStart ?? 0, input.selectionEnd ?? 0, "end");
+    updateValue(flag, input.value);
   }
 
   function toggleGroupCollapse(groupId: string) {
@@ -1736,7 +1756,7 @@ export default function App() {
     event.preventDefault();
     event.stopPropagation();
     setIsDraggingScriptFile(false);
-    const resolved = resolveDroppedPath(event);
+    const resolved = resolveTransferredPath(event.dataTransfer);
     if (resolved) {
       setFormPath(resolved);
       setFormError("");
@@ -2398,7 +2418,8 @@ export default function App() {
               if (flag.type === "path") {
                 const effectivePlaceholder = "C:\\path\\to\\target";
                 const pathIcon =
-                  flag.isPrimaryPath && active.kind === "rename" ? "folder" : "file";
+                  (flag.isPrimaryPath ? active.kind === "rename" : flag.pathKind === "directory")
+                    ? "folder" : "file";
 
                 return (
                   <div
@@ -2418,7 +2439,7 @@ export default function App() {
                         ? (e) => {
                             e.preventDefault();
                             setDraggingFlagId(null);
-                            const dropped = resolveDroppedPath(e);
+                            const dropped = resolveTransferredPath(e.dataTransfer);
                             if (dropped) updateValue(flag, dropped);
                           }
                         : undefined
@@ -2439,6 +2460,7 @@ export default function App() {
                         disabled={!compatible}
                         value={String(value)}
                         placeholder={effectivePlaceholder}
+                        onPaste={(event) => pastePath(event, flag)}
                         onChange={(event) => updateValue(flag, event.target.value)}
                       />
                       {String(value) && compatible && (

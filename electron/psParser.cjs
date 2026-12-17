@@ -4,9 +4,19 @@ const { execFile } = require("child_process");
 const PATH_PARAM_REGEX =
   /^(path|literalpath|filepath|file|folder|folderpath|dir|directory|target|targetpath|source|sourcepath|input|inputpath|root|rootpath)$/i;
 
-const FILE_HINT_REGEX = /^(filepath|file|inputfile|targetfile)$/i;
-const DIR_HINT_REGEX = /^(folder|folderpath|dir|directory|root|rootpath)$/i;
-const FILE_FLAG_REGEX = /(log|file|output|input|report|config|json|csv|txt)path$/i;
+const FILE_HINT_REGEX = /^(file|inputpath|(?:old|new|input|source|target)file)$|filepath$/i;
+const DIR_HINT_REGEX = /^(folder|dir|directory|root)$|(?:folder|dir|directory|root)path$/i;
+const SAVE_FILE_REGEX = /(?:log|output|report|json|csv|txt)(?:file)?path$|^(?:output|report|log)file$/i;
+
+function getPathKind(param, defaultKind) {
+  const names = [param.Name, ...(Array.isArray(param.Aliases) ? param.Aliases : [])];
+  const type = (param.Type || "").replace(/^(?:system\.)?io\./i, "").toLowerCase();
+  if (type === "directoryinfo" || names.some(name => DIR_HINT_REGEX.test(name))) return "directory";
+  if (names.some(name => SAVE_FILE_REGEX.test(name))) return "saveFile";
+  if (type === "fileinfo" || names.some(name => FILE_HINT_REGEX.test(name))) return "file";
+  if (names.some(name => PATH_PARAM_REGEX.test(name))) return defaultKind;
+  if (names.some(name => /path$/i.test(name) && !/^xpath$/i.test(name))) return "file";
+}
 
 function stripDefaultHints(text) {
   if (!text) return "";
@@ -120,38 +130,22 @@ function buildResultFromRaw(raw) {
     const p = params[i];
     const name = p.Name;
     if (!name) continue;
-    const aliases = Array.isArray(p.Aliases) ? p.Aliases : [];
-
     const mapped = mapTypeAndOptions(p.Type, p.ValidateSet);
     let type = mapped.type;
     const options = mapped.options;
     const isBoolParam = mapped.isBoolParam;
+    const defaultKind = inferredKind === "inspect" || (!inferredKind && bodyTargetHint === "file")
+      ? "file" : "directory";
+    let pathKind = type === "text" ? getPathKind(p, defaultKind) : undefined;
     let isPrimaryPath = false;
-    let pathKind;
-
-    if (type === "text" && !primaryPathAssigned && PATH_PARAM_REGEX.test(name)) {
+    if (pathKind) {
       type = "path";
-      isPrimaryPath = true;
-      primaryPathAssigned = true;
-      const isFileParam =
-        FILE_HINT_REGEX.test(name) || aliases.some((a) => FILE_HINT_REGEX.test(String(a)));
-      const isDirParam =
-        DIR_HINT_REGEX.test(name) || aliases.some((a) => DIR_HINT_REGEX.test(String(a)));
-      if (!inferredKind) {
-        if (isFileParam) {
-          inferredKind = "inspect";
-        } else if (isDirParam) {
-          inferredKind = "rename";
-        } else if (bodyTargetHint === "file") {
-          inferredKind = "inspect";
-        } else {
-          inferredKind = "rename";
-        }
+      if (!primaryPathAssigned && pathKind !== "saveFile" && PATH_PARAM_REGEX.test(name)) {
+        isPrimaryPath = true;
+        primaryPathAssigned = true;
+        inferredKind ??= pathKind === "file" ? "inspect" : "rename";
+        pathKind = inferredKind === "inspect" ? "file" : "directory";
       }
-      pathKind = inferredKind === "inspect" ? "file" : "directory";
-    } else if (type === "text" && FILE_FLAG_REGEX.test(name)) {
-      type = "path";
-      pathKind = "saveFile";
     }
 
     let defaultValue = normalizeDefault(p.DefaultValue, type === "path" ? "text" : type);
@@ -167,7 +161,7 @@ function buildResultFromRaw(raw) {
           ? pathKind === "file"
             ? "Путь к целевому файлу"
             : "Путь к целевой директории"
-          : "Путь к файлу"
+          : pathKind === "directory" ? "Путь к директории" : "Путь к файлу"
         : type === "toggle"
           ? "Флаг без значения"
           : type === "number"
