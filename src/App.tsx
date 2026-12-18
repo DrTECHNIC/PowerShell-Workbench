@@ -236,21 +236,10 @@ function parseAnsiSegments(input: string): AnsiSegment[] {
   return segments;
 }
 
-// Text, number, and path inputs start empty so scripts run with clean command lines
-// and fall back to their native PowerShell default values unless the user enters a value.
+// Значения по умолчанию вычисляет PowerShell при запуске сценария.
 function buildInitialValuesForFlags(flags: Flag[]): Record<string, string | boolean> {
   return Object.fromEntries(
-    flags.map((flag) => {
-      if (flag.type === "toggle") return [flag.id, flag.isBoolParam ? "" : false];
-      if (flag.type === "select") {
-        const def =
-          typeof flag.defaultValue === "string" && flag.defaultValue
-            ? flag.defaultValue
-            : flag.options?.[0] ?? "";
-        return [flag.id, def];
-      }
-      return [flag.id, ""];
-    }),
+    flags.map(flag => [flag.id, flag.type === "toggle" && !flag.isBoolParam ? false : ""]),
   );
 }
 
@@ -1239,7 +1228,10 @@ export default function App() {
         const nextDefaults = buildInitialValuesForFlags(res.flags);
         const merged: Record<string, string | boolean> = {};
         for (const f of res.flags) {
-          merged[f.id] = existing[f.id] !== undefined ? existing[f.id] : nextDefaults[f.id];
+          const value = existing[f.id] ?? nextDefaults[f.id];
+          merged[f.id] = f.type === "select" && (typeof value !== "string" || !f.options?.includes(value))
+            ? ""
+            : value;
         }
         return { ...prev, [active.id]: merged };
       });
@@ -2677,6 +2669,7 @@ export default function App() {
                         value={String(value)}
                         onChange={(event) => updateValue(flag, event.target.value)}
                       >
+                        <option value="" aria-label="Пустое значение" />
                         {flag.options?.map((option) => (
                           <option key={option} value={option}>
                             {option}

@@ -332,3 +332,41 @@ test('При редактировании сценария сохраняютс�
   assert.equal(scripts[1].group, '');
   assert.equal(scripts[1].hidden, false);
 });
+
+test('ValidateSet не подставляет первый пункт вместо значения по умолчанию', () => {
+  const { flags } = parseWithRegexFallback([
+    'param(',
+    "  [ValidateSet('A','B')][string]$Mode = 'B',",
+    "  [ValidateSet('Text','Csv')][string]$Format",
+    ')',
+  ].join('\n'));
+  assert.deepEqual(flags.map(f => f.type), ['select', 'select']);
+  assert.deepEqual(flags.map(f => f.defaultValue), ['B', '']);
+  assert.deepEqual(flags[1].options, ['Text', 'Csv']);
+});
+
+test('ValidateSet передаётся только при явном выборе и удаляется при сбросе', () => {
+  const js = ts.transpileModule(functionSource('buildInitialValuesForFlags'), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const initial = vm.runInNewContext(js + '\nbuildInitialValuesForFlags;', { Object });
+  const source = script([
+    flag('Mode', 'select', { options: ['A', 'B'], defaultValue: 'B' }),
+    flag('Format', 'select', { options: ['Text', '0'] }),
+    flag('Verbose', 'toggle'),
+  ]);
+  source.sourcePath = 'C:\\Test.ps1';
+  const values = initial(source.flags);
+  const commandText = () => build(source, { test: values }, '').text;
+  assert.equal(commandText(), source.sourcePath);
+  values.Mode = 'B';
+  values.Format = '0';
+  values.Verbose = true;
+  assert.equal(commandText(), source.sourcePath + " -Mode 'B' -Format '0' -Verbose");
+  values.Mode = '';
+  assert.equal(commandText(), source.sourcePath + " -Format '0' -Verbose");
+  values.Format = '';
+  assert.equal(commandText(), source.sourcePath + ' -Verbose');
+  Object.assign(values, initial(source.flags));
+  assert.equal(commandText(), source.sourcePath);
+});

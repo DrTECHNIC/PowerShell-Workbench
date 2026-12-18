@@ -185,10 +185,7 @@ function buildResultFromRaw(raw) {
           : type === "path"
             ? "C:\\path\\to\\target"
             : "Введите значение",
-      defaultValue:
-        type === "select"
-          ? defaultValue || (options && options[0]) || ""
-          : defaultValue,
+      defaultValue,
       options,
       min: parseBoundNumber(p.MinRange),
       max: parseBoundNumber(p.MaxRange),
