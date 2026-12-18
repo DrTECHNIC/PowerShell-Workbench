@@ -23,15 +23,19 @@ function functionSource(name) {
   return node.getText(app);
 }
 
-const command = findNode(app, n => ts.isVariableDeclaration(n) && n.name.getText(app) === 'commandState');
-assert.ok(command && ts.isCallExpression(command.initializer));
-const callback = command.initializer.arguments[0];
-const code = ts.transpileModule([
-  functionSource('quotePsString'),
-  functionSource('isCompatibleWithSet'),
-  'const build = (active, values, activeParameterSet) => (' + callback.getText(app) + ')();',
-].join('\n'), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
-const build = vm.runInNewContext(code + '\nbuild;');
+function loadModule(file) {
+  const js = ts.transpileModule(read(file), {
+    fileName: file,
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
+  }).outputText;
+  const exports = {};
+  vm.runInNewContext(js, { exports, require, Object });
+  return exports;
+}
+
+const { buildCommand: build, normalizePathText, buildInitialValuesForFlags } = loadModule('src/command.ts');
+const { isConfigValid: validate } = require('../services/settings/index.cjs');
+const terminal = read('services/terminal/index.cjs');
 
 function script(flags) {
   return { id: 'test', sourcePath: "C:\\work\\a'b.ps1", flags };
@@ -71,7 +75,7 @@ test('Некорректные числа, управляющие символы
 });
 
 test('Регулярные выражения AST-парсера доходят до PowerShell без потерь', () => {
-  const source = read('electron/psParser.cjs');
+  const source = read('services/scripts/psParser.cjs');
   const start = source.indexOf('const psCode = `');
   const end = source.indexOf('`;', start);
   assert.ok(start >= 0 && end > start);
@@ -83,8 +87,8 @@ test('Регулярные выражения AST-парсера доходят 
 });
 
 test('Устаревший процесс не сбрасывает новую сессию', async () => {
-  const start = main.indexOf('function getShellWorkingDirectory()');
-  const end = main.indexOf('function completeFileSystemPath(', start);
+  const start = terminal.indexOf('function getShellWorkingDirectory()');
+  const end = terminal.indexOf('function completeFileSystemPath(', start);
   assert.ok(start >= 0 && end > start);
   const events = [];
   const children = [];
@@ -98,8 +102,8 @@ test('Устаревший процесс не сбрасывает новую �
     children.push(child);
     return child;
   };
-  const context = vm.createContext({ fs, spawn, randomUUID, process: { platform: 'linux' }, setTimeout, clearTimeout, sendTerminalEvent: e => events.push(e), stripAnsi: s => s });
-  vm.runInContext('let psProcess = null, session = null, shellReady = false; let shellInfo = { shellExe: "test", cwd: ".", projectRoot: "." };\n' + main.slice(start, end), context);
+  const context = vm.createContext({ fs, spawn, randomUUID, reportShell: () => {}, terminateShell: async () => {}, stoppingShells: new Set(), process: { platform: 'linux' }, setTimeout, clearTimeout, sendTerminalEvent: e => events.push(e), stripAnsi: s => s });
+  vm.runInContext('let session = null; let shellInfo = { shellExe: "test", cwd: ".", projectRoot: "." };\n' + terminal.slice(start, end), context);
   try {
     const first = vm.runInContext('startPowerShellSession()', context);
     const second = vm.runInContext('startPowerShellSession()', context);
@@ -118,10 +122,6 @@ test('Устаревший процесс не сбрасывает новую �
 });
 
 test('Конфигурация проверяется до записи', () => {
-  const start = main.indexOf('function isConfigValid(');
-  const end = main.indexOf('function allowedSender(', start);
-  assert.ok(start >= 0 && end > start);
-  const validate = vm.runInNewContext(main.slice(start, end) + '\nisConfigValid;');
   assert.equal(validate({ schemaVersion: 4, scripts: [], colors: { accent: '#123456' }, promptMode: 'name' }), true);
   assert.equal(validate({ schemaVersion: 999 }), false);
   assert.equal(validate({ scripts: [null] }), false);
@@ -147,9 +147,6 @@ test('Путь с пробелами заключён в кавычки; обы�
 });
 
 test('Настройка видимости строки ввода принимает только boolean', () => {
-  const start = main.indexOf('function isConfigValid(');
-  const end = main.indexOf('function allowedSender(', start);
-  const validate = vm.runInNewContext(main.slice(start, end) + '\nisConfigValid;');
   assert.equal(validate({ showManualInput: false }), true);
   assert.equal(validate({ showManualInput: true }), true);
   assert.equal(validate({ showManualInput: 'false' }), false);
@@ -196,7 +193,7 @@ test('Иконка окна необязательна и определяетс
   }
 });
 
-const { parseWithRegexFallback } = require('../electron/psParser.cjs');
+const { parseWithRegexFallback } = require('../services/scripts/psParser.cjs');
 
 test('CompareFiles: два входных файла и сохранение результата', () => {
   const parsed = parseWithRegexFallback([
@@ -237,10 +234,7 @@ test('Дополнительные пути не меняют тип основ�
 });
 
 test('Путь из буфера обмена передаётся в PowerShell без лишних кавычек', () => {
-  const js = ts.transpileModule(functionSource('normalizePathText'), {
-    compilerOptions: { target: ts.ScriptTarget.ES2022 },
-  }).outputText;
-  const normalize = vm.runInNewContext(js + '\nnormalizePathText;');
+  const normalize = normalizePathText;
   const file = "C:\\Мои файлы\\O'Neil $HOME.txt";
   assert.equal(normalize('"' + file + '"\r\n'), file);
   assert.equal(normalize("'C:\\Мои файлы\\O''Neil $HOME.txt'"), file);
@@ -252,18 +246,7 @@ test('Путь из буфера обмена передаётся в PowerShell
 });
 
 test('Выбор иконки: 40 разных изображений по пять в ряд', () => {
-  const declarations = ['SCRIPT_ICON_COLUMNS', 'SCRIPT_ICON_OPTIONS', 'ICON_PATHS'].map(name => {
-    const node = findNode(app, n => ts.isVariableDeclaration(n) && n.name.getText(app) === name);
-    return 'const ' + node.getText(app) + ';';
-  });
-  const js = ts.transpileModule([
-    ...declarations, functionSource('getScriptIconName'), functionSource('Icon'),
-    '({ columns: SCRIPT_ICON_COLUMNS, options: SCRIPT_ICON_OPTIONS, getScriptIconName, Icon });',
-  ].join('\n'), {
-    fileName: 'icons.tsx',
-    compilerOptions: { target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React },
-  }).outputText;
-  const { columns, options, getScriptIconName, Icon } = vm.runInNewContext(js, { React: require('react') });
+  const { SCRIPT_ICON_COLUMNS: columns, SCRIPT_ICON_OPTIONS: options, getScriptIconName, Icon } = loadModule('src/icons.tsx');
   const { renderToStaticMarkup } = require('react-dom/server');
   assert.equal(columns, 5);
   assert.equal(options.length, 40);
@@ -346,10 +329,7 @@ test('ValidateSet не подставляет первый пункт вмест
 });
 
 test('ValidateSet передаётся только при явном выборе и удаляется при сбросе', () => {
-  const js = ts.transpileModule(functionSource('buildInitialValuesForFlags'), {
-    compilerOptions: { target: ts.ScriptTarget.ES2022 },
-  }).outputText;
-  const initial = vm.runInNewContext(js + '\nbuildInitialValuesForFlags;', { Object });
+  const initial = buildInitialValuesForFlags;
   const source = script([
     flag('Mode', 'select', { options: ['A', 'B'], defaultValue: 'B' }),
     flag('Format', 'select', { options: ['Text', '0'] }),

@@ -1,0 +1,97 @@
+"use strict";
+const assert = require("node:assert/strict");
+const { once } = require("node:events");
+const fs = require("node:fs");
+const path = require("node:path");
+const { setTimeout: delay } = require("node:timers/promises");
+const { app, BrowserWindow, utilityProcess } = require("electron");
+
+const dir = process.env.PSW_TEST_DIR;
+if (!dir) throw new Error("Запустите проверку через npm run test:electron.");
+app.setPath("userData", dir);
+delete process.env.VITE_DEV_SERVER_URL;
+const children = new Map();
+const fork = utilityProcess.fork.bind(utilityProcess);
+utilityProcess.fork = (file, ...args) => {
+  const child = fork(file, ...args);
+  const name = path.basename(path.dirname(file));
+  children.set(name, child);
+  child.once("exit", () => children.delete(name));
+  return child;
+};
+
+async function crash(name) {
+  const child = children.get(name);
+  const exited = once(child, "exit");
+  assert.ok(child.kill());
+  await exited;
+}
+
+async function until(check) {
+  const deadline = Date.now() + 20000;
+  while (Date.now() < deadline) {
+    if (await check()) return;
+    await delay(50);
+  }
+  throw new Error("Истекло время ожидания " + check);
+}
+
+async function verify() {
+  const wc = BrowserWindow.getAllWindows()[0].webContents;
+  if (wc.isLoading()) await once(wc, "did-finish-load");
+  const js = code => wc.executeJavaScript(code);
+  const call = (method, ...args) => js("window.psWorkbench." + method + "(..." + JSON.stringify(args) + ")");
+  await until(() => children.size === 3 && fs.existsSync(path.join(dir, "ps-workbench-config.json")));
+  assert.equal(new Set([...children.values()].map(child => child.pid)).size, 3);
+  const config = (await call("loadConfig")).config;
+  assert.equal(config.schemaVersion, 4);
+  const terminal = children.get("terminal");
+  const script = path.join(dir, "Тест списка.ps1");
+  fs.writeFileSync(script, "param([ValidateSet('A','B')][string]$Mode = 'B')\nWrite-Output ('result=' + $Mode)");
+  await crash("scripts");
+  assert.deepEqual((await call("parseScript", script)).flags[0].options, ["A", "B"]);
+  assert.equal(children.get("terminal"), terminal);
+  await crash("settings");
+  assert.deepEqual((await call("loadConfig")).config, config);
+
+  await js("window.events = []; window.psWorkbench.onTerminalEvent(e => window.events.push(e)); true");
+  const output = text => js("events.some(e => e.type === 'stdout' && e.text === " + JSON.stringify(text) + ")");
+  const done = code => js("events.some(e => e.type === 'done' && e.exitCode === " + code + ")");
+  const run = async (...args) => {
+    const result = await call("runCommand", ...args);
+    assert.ok(result.ok, result.error);
+  };
+  const quoted = file => "'" + file.replaceAll("'", "''") + "'";
+  assert.equal((await call("runCommand", "Write-Output 'forbidden'", script + ".missing.ps1")).ok, false);
+  await run("& " + quoted(script), script);
+  await until(() => done(0));
+  assert.ok(await output("result=B"));
+  assert.equal(await output("forbidden"), false);
+
+  await run("Start-Sleep -Seconds 60");
+  assert.equal((await call("runCommand", "Write-Output 'busy'")).ok, false);
+  await call("stopCommand");
+  await until(() => done(130));
+  const marker = path.join(dir, "count.txt");
+  await run("Add-Content -LiteralPath " + quoted(marker) + " -Value 'once'; Start-Sleep -Seconds 60");
+  await until(() => fs.existsSync(marker) && fs.statSync(marker).size > 0);
+  await crash("terminal");
+  await until(() => js("events.some(e => e.type === 'error' && e.message.includes('terminal'))"));
+  assert.deepEqual((await call("loadConfig")).config, config);
+  await js("events.length = 0");
+  await run("Write-Output 'recovered'");
+  await until(() => done(0));
+  assert.ok(await output("recovered"));
+  assert.equal(fs.readFileSync(marker, "utf8").trim(), "once");
+  assert.equal(await js("events.some(e => e.type === 'shellPid')"), false);
+}
+
+require("../electron/main.cjs");
+let passed = false;
+app.on("will-quit", () => {
+  if (children.size) console.error("При выходе остались активные сервисы", [...children.keys()]);
+  else if (passed) fs.writeFileSync(path.join(dir, "passed"), "");
+});
+app.whenReady().then(verify).then(() => {
+  passed = true;
+}).catch(err => console.error(err)).finally(() => app.quit());
