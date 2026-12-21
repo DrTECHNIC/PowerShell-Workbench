@@ -68,6 +68,7 @@ export type ShellInfo = {
   projectRoot: string;
   projectName: string;
   encoding: string;
+  executionPolicyBypass?: boolean;
 };
 
 export type TerminalEvent =
@@ -100,6 +101,10 @@ export type PsWorkbenchAPI = {
   getScriptStatus: (scriptPath: string) => Promise<{ ok: boolean; blocked: boolean; error?: string }>;
   unblockScript: (scriptPath: string) => Promise<{ ok: boolean; blocked: boolean; error?: string }>;
   getShellInfo: () => Promise<ShellInfo>;
+  beginBypass: () => Promise<{ token: string; waitMs: number }>;
+  cancelBypass: (token: string) => Promise<void>;
+  confirmBypass: (token: string, acknowledged: boolean) => Promise<{ ok: boolean; info?: ShellInfo; error?: string }>;
+  disableBypass: () => Promise<{ ok: boolean; info?: ShellInfo; error?: string }>;
   completePath: (token: string, isFirstToken?: boolean) => Promise<string[]>;
   runCommand: (command: string, scriptPath?: string) => Promise<{ ok: boolean; error?: string }>;
   openPowerShell: (command: string, scriptPath: string) => Promise<{ ok: boolean; error?: string }>;

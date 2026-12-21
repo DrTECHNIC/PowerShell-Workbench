@@ -4,6 +4,7 @@ const path = require("node:path");
 const fs = require("node:fs");
 const { pathToFileURL } = require("node:url");
 const { createClient } = require("./service-client.cjs");
+const { createBypassConsent } = require("./bypass-consent.cjs");
 
 const serviceRoot = path.join(app.isPackaged ? process.resourcesPath : path.resolve(__dirname, ".."), "services");
 const { terminateShell } = require(path.join(serviceRoot, "terminate.cjs"));
@@ -113,7 +114,10 @@ app.whenReady().then(() => {
   let shellPid = null;
   let generation = 0;
   let checking = false;
-  const terminal = connect("terminal", { projectRoot }, {
+  const bypassConsent = createBypassConsent();
+  const terminalOptions = { projectRoot, executionPolicyBypass: false };
+  let changingPolicy = false;
+  const terminal = connect("terminal", terminalOptions, {
     onEvent(event) {
       if (event.type === "shellPid") shellPid = event.pid;
       else sendTerminalEvent(event);
@@ -214,11 +218,34 @@ app.whenReady().then(() => {
     return scripts.call("unblock", filePath);
   });
 
+  async function changeExecutionPolicy(enabled) {
+    if (changingPolicy || checking) return { ok: false, error: "Дождитесь завершения текущей команды." };
+    changingPolicy = true;
+    try {
+      const result = await terminal.call("setExecutionPolicyBypass", enabled);
+      if (result.ok) terminalOptions.executionPolicyBypass = enabled;
+      return result;
+    } finally {
+      changingPolicy = false;
+    }
+  }
+
+  handle("terminal:bypass:begin", () => bypassConsent.begin());
+  handle("terminal:bypass:cancel", (_event, token) => bypassConsent.cancel(token));
+  handle("terminal:bypass:confirm", (_event, token, acknowledged) => {
+    if (!bypassConsent.confirm(token, acknowledged)) {
+      return { ok: false, error: "Прочитайте предупреждение, дождитесь окончания отсчёта и подтвердите выбор." };
+    }
+    return changeExecutionPolicy(true);
+  });
+  handle("terminal:bypass:disable", () => changeExecutionPolicy(false));
+
   handle("terminal:info", () => terminal.call("info"));
   handle("terminal:completePath", (_event, payload) =>
     terminal.call("completePath", typeof payload?.token === "string" ? payload.token : "", !!payload?.isFirstToken));
 
   handle("terminal:run", async (_event, command, scriptPath) => {
+    if (changingPolicy) return { ok: false, error: "Меняется политика выполнения PowerShell." };
     if (checking) return { ok: false, error: "PowerShell уже выполняет команду." };
     checking = true;
     const request = ++generation;
@@ -234,11 +261,14 @@ app.whenReady().then(() => {
     }
   });
   handle("terminal:openExternal", async (_event, command, scriptPath) => {
+    if (changingPolicy) return { ok: false, error: "Меняется политика выполнения PowerShell." };
     const error = await scripts.call("check", scriptPath);
     if (error !== null) return { ok: false, error: error || "Ошибка проверки сценария." };
+    if (changingPolicy) return { ok: false, error: "Меняется политика выполнения PowerShell." };
     return terminal.call("openExternal", command);
   });
   handle("terminal:stop", () => {
+    if (changingPolicy) throw new Error("Меняется политика выполнения PowerShell.");
     ++generation;
     checking = false;
     return terminal.call("stop");

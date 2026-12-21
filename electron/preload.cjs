@@ -27,6 +27,10 @@ contextBridge.exposeInMainWorld("psWorkbench", {
   getScriptStatus: (scriptPath) => ipcRenderer.invoke("scripts:status", scriptPath),
   unblockScript: (scriptPath) => ipcRenderer.invoke("scripts:unblock", scriptPath),
   getShellInfo: () => ipcRenderer.invoke("terminal:info"),
+  beginBypass: () => ipcRenderer.invoke("terminal:bypass:begin"),
+  cancelBypass: token => ipcRenderer.invoke("terminal:bypass:cancel", token),
+  confirmBypass: (token, acknowledged) => ipcRenderer.invoke("terminal:bypass:confirm", token, acknowledged),
+  disableBypass: () => ipcRenderer.invoke("terminal:bypass:disable"),
   completePath: (token, isFirstToken) =>
     ipcRenderer.invoke("terminal:completePath", { token, isFirstToken }),
   runCommand: (command, scriptPath) => ipcRenderer.invoke("terminal:run", command, scriptPath),

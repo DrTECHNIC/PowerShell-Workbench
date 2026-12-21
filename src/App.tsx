@@ -11,6 +11,7 @@ import {
   type MouseEvent as ReactMouseEvent,
 } from "react";
 import type { Flag, PromptMode, ScriptItem, ShellInfo, ThemeColors } from "./types";
+import { BypassWarning } from "./BypassWarning";
 import { type SidebarBlock, type DropTarget, isLegacyDefaultScript, normalizeGroups, applySidebarDrop, applySidebarGroupDrop } from "./sidebar";
 import { SCRIPT_ICON_COLUMNS, SCRIPT_ICON_OPTIONS, getScriptIconName, Icon } from "./icons";
 import { buildCommand, buildInitialValuesForFlags, normalizePathText, getExclusiveSwitchSet, isCompatibleWithSet } from "./command";
@@ -234,6 +235,8 @@ export default function App() {
 
   // Settings modal state
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [bypassWarning, setBypassWarning] = useState<{ token: string; waitMs: number } | null>(null);
+  const [policyBusy, setPolicyBusy] = useState(false);
   const [scriptFormOpen, setScriptFormOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<"scripts" | "terminal" | "colors">(
     "scripts",
@@ -1182,6 +1185,49 @@ export default function App() {
     return () => { document.getElementById("add-script-trigger")?.focus(); };
   }, [settingsOpen, scriptFormOpen]);
 
+  async function requestBypass() {
+    if (!api || isRunning || policyBusy) return;
+    setPolicyBusy(true);
+    try {
+      if (shellInfo.executionPolicyBypass) {
+        const result = await api.disableBypass();
+        if (!result.ok || !result.info) throw new Error(result.error || "Не удалось отключить Bypass.");
+        setShellInfo(result.info);
+        notify("success", "ExecutionPolicy Bypass отключён.");
+      } else {
+        setBypassWarning(await api.beginBypass());
+      }
+    } catch (err) {
+      notify("danger", String(err));
+    } finally {
+      setPolicyBusy(false);
+    }
+  }
+
+  function cancelBypassWarning() {
+    if (!api || !bypassWarning) return;
+    const token = bypassWarning.token;
+    setBypassWarning(null);
+    void api.cancelBypass(token).catch(err => notify("danger", String(err)));
+  }
+
+  async function confirmBypassWarning(acknowledged: boolean) {
+    if (!api || !bypassWarning || !acknowledged || policyBusy) return;
+    const token = bypassWarning.token;
+    setPolicyBusy(true);
+    setBypassWarning(null);
+    try {
+      const result = await api.confirmBypass(token, acknowledged);
+      if (!result.ok || !result.info) throw new Error(result.error || "Не удалось включить Bypass.");
+      setShellInfo(result.info);
+      notify("warning", "ExecutionPolicy Bypass включён до выхода из приложения.");
+    } catch (err) {
+      notify("danger", String(err));
+    } finally {
+      setPolicyBusy(false);
+    }
+  }
+
   // Settings: script CRUD
   function resetScriptForm() {
     setScriptFormOpen(false);
@@ -1629,7 +1675,7 @@ export default function App() {
             <span className={`status-dot ${isRunning ? "busy" : ""}`} />
             <div>
               <strong>
-                {shellInfo.shellName} {shellInfo.version}
+                {shellInfo.shellName} {shellInfo.version}{shellInfo.executionPolicyBypass && <span className="bypass-status" title="Запрошен ExecutionPolicy Bypass"> · Bypass</span>}
               </strong>
               <small>
                 {isRunning
@@ -2055,7 +2101,7 @@ export default function App() {
         <div className="modal-backdrop" onMouseDown={() => setSettingsOpen(false)}>
           <section
             className="settings-modal"
-            inert={scriptFormOpen}
+            inert={scriptFormOpen || Boolean(bypassWarning)}
             role="dialog"
             aria-modal="true"
             aria-labelledby="settings-title"
@@ -2279,6 +2325,28 @@ export default function App() {
                         </button>
                       </div>
                     </section>
+                    <section className="terminal-input-section" aria-labelledby="execution-policy-title">
+                      <div className="settings-title-row">
+                        <div>
+                          <h3 id="execution-policy-title">Политика выполнения сценариев</h3>
+                          <p>По умолчанию используется политика PowerShell. Bypass можно включить до закрытия приложения.</p>
+                        </div>
+                      </div>
+                      <div className="bypass-setting">
+                        <div>
+                          <strong>ExecutionPolicy Bypass</strong>
+                          <small className={shellInfo.executionPolicyBypass ? "bypass-status" : ""}>
+                            {shellInfo.executionPolicyBypass ? "Включён для новых сессий" : "Выключен"}
+                          </small>
+                        </div>
+                        <button type="button" className="bypass-action" aria-pressed={Boolean(shellInfo.executionPolicyBypass)}
+                          disabled={!api || isRunning || policyBusy}
+                          onClick={() => void requestBypass()}>
+                          {shellInfo.executionPolicyBypass ? "Отключить" : "Включить"}
+                        </button>
+                      </div>
+                      {isRunning && <p className="bypass-setting-hint">Дождитесь завершения выполнения команды.</p>}
+                    </section>
                   </>
                 ) : (
                   <>
@@ -2465,6 +2533,10 @@ export default function App() {
             </div>
           </section>
         </div>
+      )}
+      {bypassWarning && (
+        <BypassWarning key={bypassWarning.token} waitMs={bypassWarning.waitMs}
+          onCancel={cancelBypassWarning} onConfirm={value => void confirmBypassWarning(value)} />
       )}
       <div className="notice-stack">
         {notices.map(notice => (

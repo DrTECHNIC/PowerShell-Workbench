@@ -26,9 +26,13 @@ function getShellWorkingDirectory() {
   return shellInfo.projectRoot;
 }
 
+function getExecutionPolicyArgs() {
+  return shellInfo.executionPolicyBypass === true ? ["-ExecutionPolicy", "Bypass"] : [];
+}
+
 function startPowerShellSession() {
   stopPowerShellProcessOnly();
-  const child = spawn(shellInfo.shellExe, ["-NoLogo", "-NoExit", "-NoProfile", "-Command", "-"], {
+  const child = spawn(shellInfo.shellExe, ["-NoLogo", "-NoExit", "-NoProfile", ...getExecutionPolicyArgs(), "-Command", "-"], {
     cwd: getShellWorkingDirectory(), windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
   });
   reportShell(child.pid);
@@ -213,8 +217,9 @@ async function openExternalPowerShell(command) {
   const bootstrap = "$__pswText = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + encoded + "')); try { $ErrorActionPreference = 'Stop'; Add-Type -TypeDefinition @'\n" + nativeCode + "\n'@\n; [PSWConsoleInput]::Put($__pswText) } catch { Write-Warning $_.Exception.Message; Write-Host ('Команда для ручного ввода: ' + $__pswText) } finally { $ErrorActionPreference = 'Continue'; Remove-Variable __pswText -ErrorAction SilentlyContinue }";
   const argument = Buffer.from(bootstrap, "utf16le").toString("base64");
   if (argument.length > 28000) return { ok: false, error: "Команда слишком длинная для запуска внешней консоли." };
+  const externalPolicyArgs = getExecutionPolicyArgs().map(arg => "'" + arg + "',").join("");
   return new Promise((resolve) => {
-    execFile(shellInfo.shellExe, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference = 'Stop'; Start-Process -FilePath $env:PSW_SHELL -ArgumentList @('-NoLogo','-NoProfile','-NoExit','-EncodedCommand',$env:PSW_BOOTSTRAP) -WorkingDirectory $env:PSW_CWD"], {
+    execFile(shellInfo.shellExe, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference = 'Stop'; Start-Process -FilePath $env:PSW_SHELL -ArgumentList @('-NoLogo','-NoProfile','-NoExit'," + externalPolicyArgs + "'-EncodedCommand',$env:PSW_BOOTSTRAP) -WorkingDirectory $env:PSW_CWD"], {
       env: { ...process.env, PSW_SHELL: shellInfo.shellExe, PSW_BOOTSTRAP: argument, PSW_CWD: getShellWorkingDirectory() },
       timeout: 10000, windowsHide: true,
     }, (err) => resolve(err ? { ok: false, error: err.message } : { ok: true }));
@@ -252,13 +257,26 @@ function stop() {
   startPowerShellSession();
 }
 
-function createTerminal({ projectRoot }, emit) {
-  shellInfo = detectPowerShell(projectRoot);
+async function setExecutionPolicyBypass(enabled) {
+  if (typeof enabled !== "boolean") return { ok: false, error: "Недопустимый режим выполнения." };
+  if (runRequested || session?.pending) return { ok: false, error: "Дождитесь завершения текущей команды." };
+  if (shellInfo.executionPolicyBypass !== enabled) {
+    stopPowerShellProcessOnly();
+    await Promise.all(stoppingShells);
+    shellInfo.executionPolicyBypass = enabled;
+    sendTerminalEvent({ type: "info", info: shellInfo });
+  }
+  return { ok: true, info: shellInfo };
+}
+
+function createTerminal({ projectRoot, executionPolicyBypass }, emit) {
+  shellInfo = { ...detectPowerShell(projectRoot), executionPolicyBypass: executionPolicyBypass === true };
   sendTerminalEvent = emit;
   startPowerShellSession();
   return {
     methods: {
       info: () => shellInfo,
+      setExecutionPolicyBypass,
       run,
       stop,
       completePath: completeFileSystemPath,

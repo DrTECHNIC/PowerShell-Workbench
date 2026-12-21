@@ -6,6 +6,8 @@ const path = require("node:path");
 const { fork } = require("node:child_process");
 const { EventEmitter, once } = require("node:events");
 const { createClient } = require("../electron/service-client.cjs");
+const vm = require("node:vm");
+const { createBypassConsent } = require("../electron/bypass-consent.cjs");
 
 function fixture(t, name = "settings") {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "PS Workbench "));
@@ -101,4 +103,75 @@ test("При тайм-ауте запросы отклоняются без по
   assert.equal(await next, "new");
   assert.deepEqual(sent.map(packet => packet.method), ["run", "info", "info"]);
   await client.close();
+});
+
+test("Bypass требует 10 секунд, ознакомление и действующее подтверждение", () => {
+  let now = 0;
+  const consent = createBypassConsent(() => now);
+  const first = consent.begin();
+  assert.equal(first.waitMs, 10000);
+  now = 9999;
+  assert.equal(consent.confirm(first.token, true), false);
+  now = 10000;
+  assert.equal(consent.confirm(first.token, false), false);
+  assert.equal(consent.confirm(first.token, "true"), false);
+  assert.equal(consent.confirm(first.token, true), true);
+  assert.equal(consent.confirm(first.token, true), false);
+  const second = consent.begin();
+  now += 10000;
+  consent.cancel(second.token);
+  assert.equal(consent.confirm(second.token, true), false);
+  const third = consent.begin();
+  const fourth = consent.begin();
+  now += 10000;
+  assert.equal(consent.confirm(third.token, true), false);
+  assert.equal(consent.confirm(fourth.token, true), true);
+});
+
+test("Настройка меняет аргументы запуска PowerShell только после подтверждения режима", async () => {
+  const starts = [];
+  const external = [];
+  const stopped = [];
+  const code = fs.readFileSync(path.resolve(__dirname, "../services/terminal/index.cjs"), "utf8");
+  const spawn = (_exe, args) => {
+    const child = new EventEmitter();
+    child.pid = starts.length + 100;
+    child.exitCode = null;
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.stdout.setEncoding = child.stderr.setEncoding = () => {};
+    child.stdin = new EventEmitter();
+    child.stdin.write = () => true;
+    starts.push({ args: [...args], pid: child.pid });
+    return child;
+  };
+  const requireStub = name => {
+    if (name === "node:child_process") return { spawn, execFile: (_exe, args, _options, callback) => {
+      external.push(args.at(-1)); callback(null);
+    }};
+    if (name === "../powershell.cjs") return { detectPowerShell: dir => ({ cwd: dir, projectRoot: dir, shellExe: "test" }) };
+    if (name === "../terminate.cjs") return { terminateShell: async pid => { stopped.push(pid); } };
+    if (name === "../ipc.cjs") return {};
+    return require(name);
+  };
+  const context = vm.createContext({ require: requireStub, module: {}, process: { platform: "win32", env: {} }, Buffer, setTimeout, clearTimeout });
+  const terminal = vm.runInContext(code + '\ncreateTerminal({ projectRoot: "." }, () => {})', context);
+  try {
+    assert.equal(starts[0].args.includes("-ExecutionPolicy"), false);
+    await terminal.methods.openExternal("Write-Output test");
+    assert.equal(external[0].includes("'-ExecutionPolicy','Bypass'"), false);
+    assert.equal((await terminal.methods.setExecutionPolicyBypass("true")).ok, false);
+    assert.equal((await terminal.methods.setExecutionPolicyBypass(true)).ok, true);
+    assert.deepEqual(stopped, [100]);
+    vm.runInContext("startPowerShellSession()", context);
+    assert.deepEqual(starts[1].args.slice(-4), ["-ExecutionPolicy", "Bypass", "-Command", "-"]);
+    await terminal.methods.openExternal("Write-Output test");
+    assert.equal(external[1].includes("'-ExecutionPolicy','Bypass'"), true);
+    vm.runInContext("session.pending = 'running'", context);
+    assert.equal((await terminal.methods.setExecutionPolicyBypass(false)).ok, false);
+    vm.runInContext("session.pending = null", context);
+    assert.equal((await terminal.methods.setExecutionPolicyBypass(false)).ok, true);
+    vm.runInContext("startPowerShellSession()", context);
+    assert.equal(starts[2].args.includes("-ExecutionPolicy"), false);
+  } finally { await terminal.close(); }
 });
