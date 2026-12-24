@@ -63,9 +63,10 @@ function startPowerShellSession() {
       if (current.pending && line.startsWith(current.pending + "|")) {
         const parts = line.slice(current.pending.length + 1).split("|");
         const code = Number.parseInt(parts.shift(), 10);
+        const executionPolicyBlocked = parts.shift() === "1" && !shellInfo.executionPolicyBypass;
         shellInfo.cwd = parts.join("|").trim() || shellInfo.cwd;
         current.pending = null;
-        sendTerminalEvent({ type: "done", exitCode: Number.isFinite(code) ? code : 1, cwd: shellInfo.cwd });
+        sendTerminalEvent({ type: "done", exitCode: Number.isFinite(code) ? code : 1, cwd: shellInfo.cwd, executionPolicyBlocked });
       } else if (current.ready) {
         sendTerminalEvent({ type: "stdout", text: rawLine });
       }
@@ -239,7 +240,16 @@ async function run(command) {
     const marker = "__PSW_DONE_" + randomUUID();
     const b64 = Buffer.from(command, "utf8").toString("base64");
     current.pending = marker;
-    const line = "$global:LASTEXITCODE = 0; $__pswCode = 0; $__pswPreviousError = $Error[0]; try { $__pswCmd = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + b64 + "')); Invoke-Expression $__pswCmd; if (-not $? -or ($Error.Count -gt 0 -and $Error[0] -ne $__pswPreviousError)) { $__pswCode = 1 } elseif ($global:LASTEXITCODE -ne 0) { $__pswCode = $global:LASTEXITCODE } } catch { [Console]::Error.WriteLine($_.Exception.Message); $__pswCode = 1 }; try { [IO.Directory]::SetCurrentDirectory((Get-Location).ProviderPath) } catch {}; [Console]::WriteLine(); [Console]::WriteLine('" + marker + "|' + $__pswCode + '|' + (Get-Location).Path)\n";
+    const line = [
+      "$global:LASTEXITCODE = 0; $__pswCode = 0; $__pswPolicyBlocked = 0; $__pswCommandError = $null; $__pswPreviousError = $Error[0];",
+      "try { $__pswCmd = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + b64 + "')); Invoke-Expression $__pswCmd;",
+      "if (-not $? -or ($Error.Count -gt 0 -and $Error[0] -ne $__pswPreviousError)) { $__pswCode = 1; if ($Error.Count -gt 0 -and $Error[0] -ne $__pswPreviousError) { $__pswCommandError = $Error[0] } }",
+      "elseif ($global:LASTEXITCODE -ne 0) { $__pswCode = $global:LASTEXITCODE } }",
+      "catch { $__pswCommandError = $_; [Console]::Error.WriteLine($_.Exception.Message); $__pswCode = 1 };",
+      "if ($null -ne $__pswCommandError -and $__pswCommandError.Exception -is [System.Management.Automation.PSSecurityException] -and $__pswCommandError.FullyQualifiedErrorId -match '^UnauthorizedAccess(?:,|$)') { $__pswPolicyBlocked = 1 };",
+      "try { [IO.Directory]::SetCurrentDirectory((Get-Location).ProviderPath) } catch {};",
+      "[Console]::WriteLine(); [Console]::WriteLine('" + marker + "|' + $__pswCode + '|' + $__pswPolicyBlocked + '|' + (Get-Location).Path)",
+    ].join(" ") + "\n";
     current.child.stdin.write(line);
     return { ok: true };
   } catch (err) {

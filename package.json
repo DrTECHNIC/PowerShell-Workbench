@@ -2,7 +2,7 @@
   "name": "ps-workbench",
   "productName": "PS Workbench",
   "private": true,
-  "version": "2.0.1",
+  "version": "2.0.2",
   "author": "dr.technic",
   "description": "Desktop PowerShell script builder and runner",
   "type": "module",

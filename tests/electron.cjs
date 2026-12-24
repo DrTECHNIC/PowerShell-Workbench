@@ -46,6 +46,38 @@ async function verify() {
   const config = (await call("loadConfig")).config;
   assert.equal(config.schemaVersion, 4);
   assert.equal((await call("getShellInfo")).executionPolicyBypass, false);
+  await js("window.policyEvents = []; window.psWorkbench.onTerminalEvent(e => window.policyEvents.push(e)); true");
+  const policyError = "[System.Management.Automation.ErrorRecord]::new([System.Management.Automation.PSSecurityException]::new('test-policy'), 'UnauthorizedAccess', [System.Management.Automation.ErrorCategory]::SecurityError, 'test.ps1')";
+  const hintCount = () => js("Array.from(document.querySelectorAll('.terminal-line.system')).filter(e => e.textContent.includes('ExecutionPolicy Bypass')).length");
+  const verifyPolicyResult = async (command, code, blocked, hints, scriptPath) => {
+    await js("policyEvents.length = 0");
+    assert.equal((await call("runCommand", command, ...(scriptPath ? [scriptPath] : []))).ok, true);
+    await until(() => js("policyEvents.some(e => e.type === 'done')"));
+    const event = await js("policyEvents.find(e => e.type === 'done')");
+    assert.equal(event.exitCode, code);
+    assert.equal(event.executionPolicyBlocked, blocked);
+    await until(async () => (await hintCount()) === hints);
+  };
+  await verifyPolicyResult("throw (" + policyError + ")", 1, true, 1);
+  await verifyPolicyResult("Write-Error -ErrorRecord (" + policyError + ")", 1, true, 2);
+  await verifyPolicyResult("Write-Error 'ordinary error'", 1, false, 2);
+  await verifyPolicyResult("Write-Output 'ordinary result'", 0, false, 2);
+  assert.equal((await call("getShellInfo")).executionPolicyBypass, false);
+  let expectedHints = 2;
+  if (process.platform === "win32") {
+    const blockedScript = path.join(dir, "blocked-test.ps1");
+    fs.writeFileSync(blockedScript, "Write-Output 'must-not-run'");
+    // Limit this test to the disposable PowerShell session, not system or user policy.
+    await js("policyEvents.length = 0");
+    assert.equal((await call("runCommand", "Set-ExecutionPolicy -Scope Process -ExecutionPolicy Restricted -Force; Get-ExecutionPolicy")).ok, true);
+    await until(() => js("policyEvents.some(e => e.type === 'done')"));
+    if (await js("policyEvents.some(e => e.type === 'stdout' && e.text === 'Restricted')")) {
+      const command = "& '" + blockedScript.replaceAll("'", "''") + "'";
+      await verifyPolicyResult(command, 1, true, ++expectedHints, blockedScript);
+      assert.equal(await js("policyEvents.some(e => e.type === 'stdout' && e.text === 'must-not-run')"), false);
+    }
+  }
+
   await js('document.querySelector("button[aria-label=Настройки]").click()');
   await js('Array.from(document.querySelectorAll(".settings-nav button")).find(b => b.textContent.includes("Терминал")).click()');
   const warning = ".bypass-warning";
@@ -65,7 +97,7 @@ async function verify() {
 
   await click(".bypass-setting .bypass-action");
   await until(() => visible(warning + "[open]"));
-  await delay(10200);
+  await delay(3200);
   assert.equal(await disabled(confirm), true);
   await click(checkbox);
   await until(async () => !(await disabled(confirm)));
@@ -83,14 +115,11 @@ async function verify() {
   await until(async () => !(await disabled(".bypass-setting .bypass-action")));
   await crash("terminal");
   assert.equal((await call("getShellInfo")).executionPolicyBypass, true);
-  await js("window.policyEvents = []; window.psWorkbench.onTerminalEvent(e => window.policyEvents.push(e)); true");
+  await verifyPolicyResult("throw (" + policyError + ")", 1, false, expectedHints);
+  await js("policyEvents.length = 0");
   assert.equal((await call("runCommand", "Write-Output 'bypass-ready'")).ok, true);
   await until(() => js("policyEvents.some(e => e.type === 'done' && e.exitCode === 0)"));
   assert.equal(await js("policyEvents.some(e => e.type === 'stdout' && e.text === 'bypass-ready')"), true);
-  await click(".bypass-setting .bypass-action");
-  await until(async () => (await call("getShellInfo")).executionPolicyBypass === false);
-  await click('button[aria-label="Закрыть настройки"]');
-
   const terminal = children.get("terminal");
   const script = path.join(dir, "Тест списка.ps1");
   fs.writeFileSync(script, "param([ValidateSet('A','B')][string]$Mode = 'B')\nWrite-Output ('result=' + $Mode)");
@@ -113,6 +142,10 @@ async function verify() {
   await until(() => done(0));
   assert.ok(await output("result=B"));
   assert.equal(await output("forbidden"), false);
+  await click(".bypass-setting .bypass-action");
+  await until(async () => (await call("getShellInfo")).executionPolicyBypass === false);
+  await until(async () => !(await disabled(".bypass-setting .bypass-action")));
+  await click('button[aria-label="Закрыть настройки"]');
 
   await run("Start-Sleep -Seconds 60");
   assert.equal((await call("runCommand", "Write-Output 'busy'")).ok, false);

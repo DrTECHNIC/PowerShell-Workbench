@@ -2,7 +2,7 @@
 const { randomUUID } = require("node:crypto");
 const { performance } = require("node:perf_hooks");
 
-const WAIT_MS = 10000;
+const WAIT_MS = 3000;
 
 function createBypassConsent(now = () => performance.now()) {
   let pending = null;

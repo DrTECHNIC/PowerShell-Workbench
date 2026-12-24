@@ -528,7 +528,14 @@ export default function App() {
       }
       if (event.type === "done") {
         setShellInfo((prev) => ({ ...prev, cwd: event.cwd || prev.cwd }));
-        if (event.exitCode !== 0 && event.exitCode !== 130) {
+        if (event.executionPolicyBlocked) {
+          const message = "PowerShell заблокировал выполнение сценария. Если доверяете файлу, включите ExecutionPolicy Bypass в настройках, в разделе «Терминал». Групповые политики Windows сохраняют приоритет.";
+          setEntries((prev) => [
+            ...prev,
+            { id: nextEntryId.current++, kind: "system", text: message },
+          ]);
+          notify("danger", message);
+        } else if (event.exitCode !== 0 && event.exitCode !== 130) {
           notify("danger", `Команда завершилась с кодом ${event.exitCode}.`);
         }
         setIsRunning(false);

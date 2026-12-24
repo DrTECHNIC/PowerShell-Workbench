@@ -105,25 +105,25 @@ test("При тайм-ауте запросы отклоняются без по
   await client.close();
 });
 
-test("Bypass требует 10 секунд, ознакомление и действующее подтверждение", () => {
+test("Bypass требует 3 секунды, ознакомление и действующее подтверждение", () => {
   let now = 0;
   const consent = createBypassConsent(() => now);
   const first = consent.begin();
-  assert.equal(first.waitMs, 10000);
-  now = 9999;
+  assert.equal(first.waitMs, 3000);
+  now = 2999;
   assert.equal(consent.confirm(first.token, true), false);
-  now = 10000;
+  now = 3000;
   assert.equal(consent.confirm(first.token, false), false);
   assert.equal(consent.confirm(first.token, "true"), false);
   assert.equal(consent.confirm(first.token, true), true);
   assert.equal(consent.confirm(first.token, true), false);
   const second = consent.begin();
-  now += 10000;
+  now += 3000;
   consent.cancel(second.token);
   assert.equal(consent.confirm(second.token, true), false);
   const third = consent.begin();
   const fourth = consent.begin();
-  now += 10000;
+  now += 3000;
   assert.equal(consent.confirm(third.token, true), false);
   assert.equal(consent.confirm(fourth.token, true), true);
 });

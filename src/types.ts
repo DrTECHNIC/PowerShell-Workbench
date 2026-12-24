@@ -74,7 +74,7 @@ export type ShellInfo = {
 export type TerminalEvent =
   | { type: "stdout"; text: string }
   | { type: "stderr"; text: string }
-  | { type: "done"; exitCode: number; cwd: string }
+  | { type: "done"; exitCode: number; cwd: string; executionPolicyBlocked?: boolean }
   | { type: "info"; info: ShellInfo }
   | { type: "error"; message: string };
 
