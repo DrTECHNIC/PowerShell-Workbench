@@ -7,6 +7,7 @@ const { spawn, execFile } = require("node:child_process");
 const { serve } = require("../ipc.cjs");
 const { detectPowerShell } = require("../powershell.cjs");
 const { terminateShell } = require("../terminate.cjs");
+const { buildExternalBootstrap } = require("./external-input.cjs");
 
 let shellInfo;
 let session = null;
@@ -198,25 +199,7 @@ function completeFileSystemPath(rawToken, isFirstToken) {
 async function openExternalPowerShell(command) {
   if (process.platform !== "win32") return { ok: false, error: "Функция доступна только в Windows." };
   if (typeof command !== "string" || !command.trim() || /[\x00-\x1f\x7f]/.test(command)) return { ok: false, error: "Команда должна быть одной строкой без управляющих символов." };
-  // WriteConsoleInputW operates on the new console, not on the foreground window.
-  const nativeCode = [
-    'using System; using System.Runtime.InteropServices;',
-    'public static class PSWConsoleInput {',
-    '[StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] struct KeyEvent { public int Down; public ushort Repeat, VirtualKey, Scan; public char Character; public uint Control; }',
-    '[StructLayout(LayoutKind.Explicit, CharSet=CharSet.Unicode)] struct InputRecord { [FieldOffset(0)] public ushort Type; [FieldOffset(4)] public KeyEvent Key; }',
-    '[DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)] static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr security, uint creation, uint flags, IntPtr template);',
-    '[DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)] static extern bool WriteConsoleInputW(IntPtr handle, InputRecord[] records, uint count, out uint written);',
-    '[DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);',
-    'public static void Put(string text) {',
-    'IntPtr handle = CreateFileW("CONIN$", 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);',
-    'if (handle == new IntPtr(-1)) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());',
-    'try { InputRecord[] records = new InputRecord[text.Length * 2]; int i = 0; foreach (char ch in text) { InputRecord record = new InputRecord { Type = 1, Key = new KeyEvent { Down = 1, Repeat = 1, VirtualKey = 0xE7, Character = ch } };',
-    'InputRecord up = record; up.Key.Down = 0; records[i++] = record; records[i++] = up; } uint written; if (!WriteConsoleInputW(handle, records, (uint)records.Length, out written) || written != records.Length) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error()); } finally { CloseHandle(handle); }',
-    '} }',
-  ].join("\n");
-  const encoded = Buffer.from(command, "utf8").toString("base64");
-  const bootstrap = "$__pswText = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + encoded + "')); try { $ErrorActionPreference = 'Stop'; Add-Type -TypeDefinition @'\n" + nativeCode + "\n'@\n; [PSWConsoleInput]::Put($__pswText) } catch { Write-Warning $_.Exception.Message; Write-Host ('Команда для ручного ввода: ' + $__pswText) } finally { $ErrorActionPreference = 'Continue'; Remove-Variable __pswText -ErrorAction SilentlyContinue }";
-  const argument = Buffer.from(bootstrap, "utf16le").toString("base64");
+  const argument = Buffer.from(buildExternalBootstrap(command), "utf16le").toString("base64");
   if (argument.length > 28000) return { ok: false, error: "Команда слишком длинная для запуска внешней консоли." };
   const externalPolicyArgs = getExecutionPolicyArgs().map(arg => "'" + arg + "',").join("");
   return new Promise((resolve) => {

@@ -3,11 +3,12 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { fork } = require("node:child_process");
+const { fork, spawnSync } = require("node:child_process");
 const { EventEmitter, once } = require("node:events");
 const { createClient } = require("../electron/service-client.cjs");
 const vm = require("node:vm");
 const { createBypassConsent } = require("../electron/bypass-consent.cjs");
+const { buildExternalBootstrap } = require("../services/terminal/external-input.cjs");
 
 function fixture(t, name = "settings") {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "PS Workbench "));
@@ -146,27 +147,35 @@ test("Настройка меняет аргументы запуска PowerShe
     return child;
   };
   const requireStub = name => {
-    if (name === "node:child_process") return { spawn, execFile: (_exe, args, _options, callback) => {
-      external.push(args.at(-1)); callback(null);
+    if (name === "node:child_process") return { spawn, execFile: (_exe, args, options, callback) => {
+      external.push({ launcher: args.at(-1), env: options.env }); callback(null);
     }};
     if (name === "../powershell.cjs") return { detectPowerShell: dir => ({ cwd: dir, projectRoot: dir, shellExe: "test" }) };
     if (name === "../terminate.cjs") return { terminateShell: async pid => { stopped.push(pid); } };
     if (name === "../ipc.cjs") return {};
+    if (name === "./external-input.cjs") return { buildExternalBootstrap };
     return require(name);
   };
   const context = vm.createContext({ require: requireStub, module: {}, process: { platform: "win32", env: {} }, Buffer, setTimeout, clearTimeout });
   const terminal = vm.runInContext(code + '\ncreateTerminal({ projectRoot: "." }, () => {})', context);
   try {
     assert.equal(starts[0].args.includes("-ExecutionPolicy"), false);
-    await terminal.methods.openExternal("Write-Output test");
-    assert.equal(external[0].includes("'-ExecutionPolicy','Bypass'"), false);
+    const command = "Write-Output 'тестовый путь C:\\New Folder $HOME; x''y'";
+    assert.equal((await terminal.methods.openExternal(command)).ok, true);
+    assert.equal(external[0].launcher.includes("'-ExecutionPolicy','Bypass'"), false);
+    assert.ok(external[0].launcher.includes("'-NoExit'"));
+    assert.equal(Buffer.from(external[0].env.PSW_BOOTSTRAP, "base64").toString("utf16le"), buildExternalBootstrap(command));
+    assert.equal(external[0].env.PSW_CWD, ".");
+    assert.equal((await terminal.methods.openExternal("Write-Output test\nexit")).ok, false);
+    assert.equal((await terminal.methods.openExternal("x".repeat(30000))).ok, false);
+    assert.equal(external.length, 1);
     assert.equal((await terminal.methods.setExecutionPolicyBypass("true")).ok, false);
     assert.equal((await terminal.methods.setExecutionPolicyBypass(true)).ok, true);
     assert.deepEqual(stopped, [100]);
     vm.runInContext("startPowerShellSession()", context);
     assert.deepEqual(starts[1].args.slice(-4), ["-ExecutionPolicy", "Bypass", "-Command", "-"]);
     await terminal.methods.openExternal("Write-Output test");
-    assert.equal(external[1].includes("'-ExecutionPolicy','Bypass'"), true);
+    assert.equal(external[1].launcher.includes("'-ExecutionPolicy','Bypass'"), true);
     vm.runInContext("session.pending = 'running'", context);
     assert.equal((await terminal.methods.setExecutionPolicyBypass(false)).ok, false);
     vm.runInContext("session.pending = null", context);
@@ -174,4 +183,44 @@ test("Настройка меняет аргументы запуска PowerShe
     vm.runInContext("startPowerShellSession()", context);
     assert.equal(starts[2].args.includes("-ExecutionPolicy"), false);
   } finally { await terminal.close(); }
+});
+
+
+test("Внешняя консоль получает исходную команду и восстанавливает обработчик ввода", t => {
+  const shells = ["pwsh.exe", "powershell.exe", "pwsh"].filter(shell => !spawnSync(shell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "exit"], { timeout: 10000 }).error);
+  if (!shells.length) return t.skip("PowerShell не установлен.");
+  const command = "Write-Output 'тестовый путь C:\\New Folder $HOME; x''y'";
+  const encoded = Buffer.from(command, "utf8").toString("base64");
+  const bootstrap = buildExternalBootstrap(command);
+  assert.ok(bootstrap.includes("ReadConsoleW"));
+  assert.ok(!bootstrap.includes("WriteConsoleInput"));
+  assert.ok(!bootstrap.includes("Invoke-Expression"));
+
+  // The actual Windows console read requires an interactive Windows terminal.
+  // Compile the native helper and replace only that call for this test.
+  const simulated = bootstrap.replace(
+    "[PSWConsoleInput]::ReadPreparedLine($text)",
+    "& $global:__pswTestRead $text",
+  );
+  for (const shell of shells) {
+    const script = `
+$ErrorActionPreference = 'Stop'
+$expected = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encoded}'))
+function global:PSConsoleHostReadLine { 'original reader' }
+$global:__pswTestRead = {
+    param($text)
+    if ($text -cne $expected) { throw 'Incorrect initial command' }
+    'edited command'
+}
+${simulated}
+if (-not ('PSWConsoleInput' -as [type])) { throw 'Native compilation failed' }
+if ((PSConsoleHostReadLine) -cne 'edited command') { throw 'Edited command not returned' }
+if ((PSConsoleHostReadLine) -cne 'original reader') { throw 'Original reader not restored' }
+if (Get-Variable __pswPreparedCommand -Scope Global -ErrorAction SilentlyContinue) { throw 'Temporary command retained' }
+'PSW_EXTERNAL_OK'
+`;
+    const result = spawnSync(shell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], { encoding: "utf8", timeout: 30000 });
+    assert.equal(result.status, 0, String(result.error || result.stderr));
+    assert.ok(result.stdout.includes("PSW_EXTERNAL_OK"), result.stdout + result.stderr);
+  }
 });
