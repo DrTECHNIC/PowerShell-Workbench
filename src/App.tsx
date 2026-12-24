@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -276,6 +277,7 @@ export default function App() {
   const nextEntryId = useRef(1);
   const runRequestRef = useRef(0);
   const terminalScrollRef = useRef<HTMLDivElement | null>(null);
+  const followTerminalOutputRef = useRef(true);
   const manualInputRef = useRef<HTMLInputElement | null>(null);
   const manualFormRef = useRef<HTMLFormElement | null>(null);
   const historyIndexRef = useRef<number>(-1);
@@ -544,10 +546,10 @@ export default function App() {
     return unsubscribe;
   }, [api, notify]);
 
-  // Auto-scroll terminal to bottom
-  useEffect(() => {
+  // Follow new output only while the user is at the bottom of the terminal.
+  useLayoutEffect(() => {
     const el = terminalScrollRef.current;
-    if (el) {
+    if (el && followTerminalOutputRef.current) {
       el.scrollTop = el.scrollHeight;
     }
   }, [entries, isRunning]);
@@ -934,6 +936,7 @@ export default function App() {
   }
 
   function clearTerminal() {
+    followTerminalOutputRef.current = true;
     setEntries([]);
     setShowBanner(false);
   }
@@ -947,6 +950,7 @@ export default function App() {
       return;
     }
 
+    followTerminalOutputRef.current = true;
     setEntries((prev) => [
       ...prev,
       { id: nextEntryId.current++, kind: "command", promptSuffix, text: displayText ?? trimmed },
@@ -1747,7 +1751,19 @@ export default function App() {
               </div>
             </div>
 
-            <div className="terminal-body" ref={terminalScrollRef}>
+            <div
+              className="terminal-body"
+              ref={terminalScrollRef}
+              onScroll={(event) => {
+                const { scrollHeight, scrollTop, clientHeight } = event.currentTarget;
+                followTerminalOutputRef.current = scrollHeight - scrollTop - clientHeight <= 2;
+              }}
+              onWheel={(event) => {
+                if (event.deltaY < 0 && event.currentTarget.scrollTop > 0) {
+                  followTerminalOutputRef.current = false;
+                }
+              }}
+            >
               {showBanner && (
                 <div className="terminal-banner">
                   <div className="terminal-meta">Windows PowerShell 5.1</div>

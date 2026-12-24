@@ -2,6 +2,14 @@
 @import "tailwindcss";
 
 @layer base {
+  * {
+    scrollbar-width: none;
+  }
+
+  *::-webkit-scrollbar {
+    display: none;
+  }
+
   :root {
     font-family: "Inter", sans-serif;
     color: var(--color-text, #e8edf5);
@@ -1116,7 +1124,6 @@
 .settings-content {
   padding: 22px 26px 30px;
   overflow-y: auto;
-  scrollbar-gutter: stable;
 }
 
 .settings-title-row {
@@ -1783,14 +1790,12 @@
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  scrollbar-gutter: auto;
 }
 .settings-scripts-content > .settings-title-row { flex: none; }
 .connected-scripts-scroll {
   flex: 1 1 0;
   min-height: 0;
   overflow-y: auto;
-  scrollbar-gutter: stable;
 }
 .settings-scripts-footer {
   flex: none;
